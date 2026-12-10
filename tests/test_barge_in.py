@@ -4,9 +4,14 @@ from unittest.mock import AsyncMock, MagicMock
 import numpy as np
 import pytest
 
-from clawsona.barge_in import BargeInListener, addressed_interruption, is_reply_echo
+from clawsona.barge_in import (
+    BargeInListener,
+    addressed_interruption,
+    interruption_follow_up,
+    is_reply_echo,
+)
 from clawsona.config import Settings
-from clawsona.vad import CHUNK_SIZE
+from clawsona.vad import CHUNK_SIZE, FRAME_MS
 from clawsona.wakeword import WakeWordDetector
 
 
@@ -38,8 +43,51 @@ def test_only_a_known_echo_prefix_can_be_removed_before_a_direct_address():
     )
 
 
+def test_named_stop_after_garbled_echo_requires_a_sentence_boundary():
+    wake = WakeWordDetector("Мира", ["Mira"])
+    mixed = "I've been told along the valley's river in the 1600s. Mira stop please."
+    reply = (
+        "The settlement stood near the valley and grew through the seventeenth century."
+    )
+    assert addressed_interruption(mixed, reply, wake) == "Mira stop please."
+    assert addressed_interruption(mixed.replace("1600s.", "1600s"), reply, wake) is None
+    assert (
+        addressed_interruption(
+            mixed.replace("stop please", "tell me more"), reply, wake
+        )
+        is None
+    )
+    assert addressed_interruption(mixed, reply + " Mira, stop please.", wake) is None
+
+
 def test_echo_guard_normalizes_configured_aliases_across_languages():
     assert is_reply_echo("Mira", "Я Мира.", ["Мира", "Mira"])
+
+
+def test_pause_prefix_keeps_real_follow_up_questions():
+    assert (
+        interruption_follow_up("Wait, what about tomorrow?") == "what about tomorrow?"
+    )
+    assert (
+        interruption_follow_up("Wait for the next track.") == "Wait for the next track."
+    )
+
+
+def test_bare_stop_requires_a_complete_command_and_checks_for_echo():
+    wake = WakeWordDetector("Мира")
+    reply = "The city grew from a small settlement. Here is why."
+    assert addressed_interruption("Stop please.", reply, wake) == "Stop please."
+    assert addressed_interruption("Stop at the next street.", reply, wake) is None
+    assert addressed_interruption("Why not stop in the city?", reply, wake) is None
+    assert addressed_interruption("Stop please.", "Now say stop clearly.", wake) is None
+    assert (
+        addressed_interruption(
+            "The city grew from a small settlement. Cancel.", reply, wake
+        )
+        == "Cancel."
+    )
+    assert addressed_interruption("Traditional Lecy. Stop.", reply, wake) == "Stop."
+    assert addressed_interruption("Traditional Lecy stop.", reply, wake) is None
 
 
 def listener(mocker, *, mode="name", texts=(), frames=25, events=None, **overrides):
@@ -60,24 +108,51 @@ def listener(mocker, *, mode="name", texts=(), frames=25, events=None, **overrid
         counter += 1
         if counter > frames:
             await asyncio.Event().wait()
-        return np.full((CHUNK_SIZE, 1), counter, dtype=np.int16)
+        return (
+            np.full((CHUNK_SIZE, 1), counter, dtype=np.int16),
+            counter * FRAME_MS / 1000,
+        )
 
     vad.process_chunk.side_effect = lambda chunk: events.get(int(chunk[0, 0]))
-    audio = MagicMock(read_async=read)
+    audio = MagicMock(read_timed_async=read)
     stt = MagicMock(transcribe_buffer=AsyncMock(side_effect=texts))
     return BargeInListener(config, audio, stt), audio, stt
 
 
+@pytest.mark.parametrize(
+    "command", ["Стоп.", "Отмена.", "Please cancel.", "Мира, отмени ответ."]
+)
+async def test_short_cancel_stops_without_waiting_for_more_speech(mocker, command):
+    watch, audio, stt = listener(mocker, texts=[command], events={1: "speech_start"})
+    notify = MagicMock()
+    assert (
+        await asyncio.wait_for(
+            watch.listen(notify, lambda: "История началась много веков назад."), 1
+        )
+        == "Мира"
+    )
+    notify.assert_called_once()
+    stt.transcribe_buffer.assert_awaited_once()
+    assert len(stt.transcribe_buffer.await_args.args[0]) // (2 * CHUNK_SIZE) == 12
+    audio.stop.assert_called_once()
+
+
 @pytest.mark.asyncio
 async def test_name_confirmation_stops_early_but_keeps_full_question_and_onset(mocker):
-    watch, audio, stt = listener(mocker, texts=["Мира", "Мира, объясни другой пример"])
+    watch, audio, stt = listener(
+        mocker, texts=["Мира, объясни", "Мира, объясни другой пример"]
+    )
     on_interrupt = MagicMock()
     result = await asyncio.wait_for(
-        watch.listen(on_interrupt, lambda: "Старый ответ"), 1
+        watch.listen(on_interrupt, lambda: "Старый ответ", preferred_language="en"), 1
     )
     assert result == "Мира, объясни другой пример"
     on_interrupt.assert_called_once()
     assert stt.transcribe_buffer.await_count == 2
+    assert [call.kwargs for call in stt.transcribe_buffer.call_args_list] == [
+        {"confirmation_only": True},
+        {"preferred_language": "en"},
+    ]
     partial, full = [
         np.frombuffer(c.args[0], dtype=np.int16)
         for c in stt.transcribe_buffer.call_args_list
@@ -125,7 +200,7 @@ async def test_cancellation_stops_capture_and_pending_recognition(mocker):
     watch, audio, stt = listener(mocker, frames=1000)
     started, closed = asyncio.Event(), asyncio.Event()
 
-    async def blocked(data):
+    async def blocked(data, **options):
         started.set()
         try:
             await asyncio.Event().wait()
@@ -165,13 +240,84 @@ async def test_rejected_final_recognition_does_not_forward_a_partial_question(mo
     )
 
 
+async def test_confirmed_pause_does_not_forward_unaddressed_echo(mocker):
+    watch, _, _ = listener(
+        mocker,
+        texts=[
+            "I was somewhere in that valley. Mira stop please.",
+            "The valley was inhabited in the seventeenth century.",
+        ],
+    )
+    on_interrupt = MagicMock()
+    result = await asyncio.wait_for(
+        watch.listen(
+            on_interrupt, lambda: "The town started as a settlement by the river."
+        ),
+        1,
+    )
+    assert result == "Мира"
+    on_interrupt.assert_called_once()
+
+
+async def test_conflicting_mixed_transcript_does_not_send_the_assistants_reply(mocker):
+    watch, _, stt = listener(
+        mocker,
+        frames=50,
+        texts=[
+            "Mira, make it possible.",
+            "Mira, 1,122 and picked off a golden age in one.",
+            "Could you explain that more slowly?",
+        ],
+    )
+    result = await asyncio.wait_for(
+        watch.listen(
+            MagicMock(),
+            lambda: "He took it in 1122 and kicked off a golden age.",
+            playback_stopped_at=lambda: 0.65,
+        ),
+        1,
+    )
+    assert result == "Could you explain that more slowly?"
+    assert stt.transcribe_buffer.await_count == 3
+
+
+@pytest.mark.parametrize(
+    "tail_text,expected",
+    [("", "Мира"), ("А какая погода завтра?", "А какая погода завтра?")],
+)
+async def test_name_only_uses_clean_audio_after_speaker_echo(
+    mocker, tail_text, expected
+):
+    watch, _, stt = listener(
+        mocker,
+        frames=50,
+        texts=["Мира.", tail_text],
+    )
+    result = await asyncio.wait_for(
+        watch.listen(
+            MagicMock(),
+            lambda: (
+                "It's three degrees in Tbilisi, feeling like zero. There is light rain."
+            ),
+            playback_stopped_at=lambda: 0.65,
+        ),
+        1,
+    )
+    assert result == expected
+    _, tail = (
+        np.frombuffer(call.args[0], dtype=np.int16)
+        for call in stt.transcribe_buffer.call_args_list
+    )
+    assert tail[0] == 29 and tail[-1] == 50
+
+
 @pytest.mark.asyncio
 async def test_name_checks_work_when_max_utterance_is_shorter_than_check_interval(
     mocker,
 ):
     watch, audio, stt = listener(
         mocker,
-        texts=["Мира", "Мира, другой вопрос"],
+        texts=["Мира, другой", "Мира, другой вопрос"],
         frames=1000,
         events={1: "speech_start"},
         max_utterance_s=1,
@@ -188,31 +334,34 @@ async def test_name_checks_work_when_max_utterance_is_shorter_than_check_interva
 
 @pytest.mark.asyncio
 async def test_name_spoken_during_slow_check_is_not_lost_in_a_cadence_gap(mocker):
-    watch, audio, stt = listener(mocker, frames=70)
-    original_read = audio.read_async
+    watch, audio, stt = listener(
+        mocker, frames=140, events={1: "speech_start", 70: "speech_end"}
+    )
+    original_read = audio.read_timed_async
     latest, calls = 0, 0
 
     async def read():
         nonlocal latest
-        chunk = await original_read()
+        chunk, captured_at = await original_read()
         latest = int(chunk[0, 0])
-        return chunk
+        return chunk, captured_at
 
-    async def recognize(data):
+    async def recognize(data, **options):
         nonlocal calls
         calls += 1
         if calls == 1:
-            while latest < 35:
+            while latest < 90:
                 await asyncio.sleep(0)
             return "фоновая речь"
         if calls == 2:
-            # Marker 20 represents the short name spoken during the first check.
+            # The name and its endpoint both arrived during a slower check.
+            # Marker 20 has already fallen out of the usual 32-frame window.
             if 20 in np.frombuffer(data, dtype=np.int16):
                 return "Мира, другой вопрос"
             return "другой вопрос"
         return "Мира, другой вопрос целиком"
 
-    audio.read_async = read
+    audio.read_timed_async = read
     stt.transcribe_buffer.side_effect = recognize
     on_interrupt = MagicMock()
     result = await asyncio.wait_for(

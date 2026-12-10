@@ -2,19 +2,33 @@ import asyncio
 import logging
 import queue
 import threading
+from time import perf_counter
 
 import numpy as np
 import sounddevice as sd
+
+from clawsona.echo_filter import finish_playback, note_playback
+from clawsona.timing import log_timing
 
 logger = logging.getLogger(__name__)
 CHANNELS = 1
 
 
 class AudioCapture:
-    def __init__(self, sample_rate: int = 16000, chunk_size: int = 480, device=None):
+    def __init__(
+        self,
+        sample_rate: int = 16000,
+        chunk_size: int = 480,
+        device=None,
+        *,
+        echo_filter=None,
+    ):
         self.sample_rate = sample_rate
         self.chunk_size = chunk_size
         self.device = device
+        self._echo_filter = echo_filter
+        self._echo_frames = 0
+        self._echo_seconds = 0.0
         self._q: queue.Queue = queue.Queue(
             maxsize=max(2, sample_rate * 2 // chunk_size)
         )
@@ -25,8 +39,16 @@ class AudioCapture:
     def _sd_callback(self, indata, frames, time, status) -> None:
         if status:
             logger.debug("Audio input: %s", status)
+        offset = -frames / self.sample_rate
+        if time is not None:
+            # Translate PortAudio's ADC clock to the clock used by playback.
+            adc_offset = time.inputBufferAdcTime - time.currentTime
+            if -1.0 <= adc_offset <= 0.05:
+                offset = adc_offset
+        captured_at = perf_counter() + offset
+        block = indata.copy(), captured_at
         try:
-            self._q.put_nowait(indata.copy())
+            self._q.put_nowait(block)
         except queue.Full:
             # A slow consumer must not block PortAudio or grow memory indefinitely.
             try:
@@ -34,7 +56,7 @@ class AudioCapture:
             except queue.Empty:
                 pass
             try:
-                self._q.put_nowait(indata.copy())
+                self._q.put_nowait(block)
             except queue.Full:
                 pass
         if self._loop is not None and not self._loop.is_closed():
@@ -79,11 +101,33 @@ class AudioCapture:
             finally:
                 stream.close()
         self._clear_queue()
+        if self._echo_frames:
+            log_timing(
+                "audio_echo_filter",
+                self._echo_seconds,
+                suppressed_frames=self._echo_frames,
+            )
+        self._echo_frames = 0
+        self._echo_seconds = 0.0
+
+    def _samples(self, block) -> np.ndarray:
+        pcm, captured_at = block
+        if self._echo_filter is None:
+            return pcm
+        started = perf_counter()
+        clean = self._echo_filter.clean(pcm, captured_at)
+        self._echo_seconds += perf_counter() - started
+        self._echo_frames += clean is not pcm
+        return clean
 
     def read_sync(self, timeout=None) -> np.ndarray:
-        return self._q.get(timeout=timeout)
+        return self._samples(self._q.get(timeout=timeout))
 
     async def read_async(self) -> np.ndarray:
+        samples, _ = await self.read_timed_async()
+        return samples
+
+    async def read_timed_async(self) -> tuple[np.ndarray, float]:
         # The callback wakes the event loop; cancellation leaves no queue reader
         # in a worker thread that could steal audio from the next recording.
         loop = asyncio.get_running_loop()
@@ -93,7 +137,8 @@ class AudioCapture:
         while True:
             self._ready.clear()
             try:
-                return self._q.get_nowait()
+                block = self._q.get_nowait()
+                return self._samples(block), block[1]
             except queue.Empty:
                 await self._ready.wait()
 
@@ -107,12 +152,15 @@ def _play_sync(
 ) -> None:
     if cancelled is not None and cancelled.is_set():
         return
-    sd.play(
-        np.frombuffer(audio_data, dtype=np.int16), samplerate=sample_rate, device=device
-    )
-    if cancelled is not None and cancelled.is_set():
-        sd.stop()
-    sd.wait()
+    pcm = np.frombuffer(audio_data, dtype=np.int16)
+    note_playback(pcm, sample_rate)
+    try:
+        sd.play(pcm, samplerate=sample_rate, device=device)
+        if cancelled is not None and cancelled.is_set():
+            sd.stop()
+        sd.wait()
+    finally:
+        finish_playback()
 
 
 async def play_audio_async(

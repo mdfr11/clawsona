@@ -1,20 +1,45 @@
 import asyncio
+import logging
 import secrets
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 
 from aiohttp import web
 
-from clawsona.agent_tools import weather, web_search
+from clawsona.agent_tools import web_search
+from clawsona.file_actions import FileActions, FileCommand
 from clawsona.music import YandexMusicPlayer
-from clawsona.timing import stage_timer, timing_context
+from clawsona.openclaw_client import create_chat_client
+from clawsona.timing import correlation_id, stage_timer, timing_context
+
+logger = logging.getLogger(__name__)
+# Leave time to return the error before the OpenClaw plugin's 120-second limit.
+FILE_TOOL_TIMEOUT_S = 115
 
 
-def create_tool_app(config, music=None):
+def create_file_actions(config):
+    if "files" not in config.enabled_modules:
+        return None
+
+    async def summarize(messages):
+        with stage_timer("file_summary_model", model=config.openclaw_notes_agent):
+            async with aclosing(
+                create_chat_client(config).chat_stream(messages, notes=True)
+            ) as stream:
+                async for chunk in stream:
+                    yield chunk
+
+    return FileActions(config.file_export_dir, summarize)
+
+
+def create_tool_app(config, music=None, *, files=None, show_file=None):
+    enabled = frozenset(config.openclaw_tool_modules)
+    if files is None:
+        files = create_file_actions(config)
     player = (
-        music
-        if music is not None
-        else (YandexMusicPlayer(config) if config.music_enabled else None)
+        (music if music is not None else YandexMusicPlayer(config))
+        if "music" in enabled
+        else None
     )
 
     @web.middleware
@@ -41,27 +66,73 @@ def create_tool_app(config, music=None):
                     message = message.replace(secret, "[redacted]")
             return web.json_response({"error": message[:300]}, status=400)
 
-    app = web.Application(middlewares=[authorize], client_max_size=8192)
+    app = web.Application(middlewares=[authorize], client_max_size=160 * 1024)
 
     async def execute(request):
         operation = request.match_info["operation"]
+        if operation not in enabled:
+            raise web.HTTPNotFound()
+        tool_call = correlation_id(request.headers.get("X-ClawSona-Tool-Call"))
+        gateway_run = correlation_id(request.headers.get("X-ClawSona-Gateway-Run"))
+        trace = {"tool_call": tool_call or uuid.uuid4().hex[:8]}
+        if gateway_run is not None:
+            trace["gateway_run"] = gateway_run
         with (
-            timing_context(tool_call=uuid.uuid4().hex[:8]),
-            stage_timer("tool", operation=operation),
+            timing_context(**trace),
+            stage_timer("tool", operation=operation) as metrics,
         ):
-            return await execute_tool(request, operation)
+            response = await execute_tool(request, operation, metrics)
+            metrics["http_status"] = response.status
+            if response.status >= 400:
+                metrics["status"] = "error"
+            return response
 
-    async def execute_tool(request, operation):
+    async def execute_tool(request, operation, metrics):
         data = await request.json()
         if not isinstance(data, dict):
             raise ValueError("Ожидается объект параметров")
-        if operation == "weather":
-            result = await weather(data.get("city", ""), data.get("day_offset", 0))
+        if operation == "files":
+            command = FileCommand.model_validate(data)
+            try:
+                with stage_timer("file_action", action=command.action) as file_metrics:
+                    async with asyncio.timeout(FILE_TOOL_TIMEOUT_S):
+                        file = await files.run(command)
+                    file_metrics["status"] = file.status
+            except TimeoutError:
+                message = (
+                    "File action timed out. Check the result before retrying."
+                    if command.english
+                    else "Действие с файлом заняло слишком много времени. Проверьте результат перед повтором."
+                )
+                return web.json_response(
+                    {"status": "error", "error": message}, status=504
+                )
+            metrics["status"] = file.status
+            if file.status == "error":
+                return web.json_response(
+                    {"status": file.status, "error": file.voice}, status=400
+                )
+            result = {
+                "status": file.status,
+                "message": file.voice,
+                "path": str(file.path) if file.path is not None else None,
+                "text": file.text,
+            }
+            if show_file is not None and file.title:
+                try:
+                    show_file(file)
+                except Exception as exc:
+                    logger.warning("Не удалось показать файл (%s)", type(exc).__name__)
+                    metrics["status"] = result["status"] = "partial"
+                    result["preview_available"] = False
         elif operation == "search":
-            result = await web_search(data.get("query", ""), config.deepseek_api_key)
+            options = {
+                key: data[key] for key in ("day_offset", "time_zone") if key in data
+            }
+            result = await web_search(
+                data.get("query", ""), config.deepseek_api_key, **options
+            )
         elif operation == "music":
-            if not config.music_enabled or player is None:
-                raise ValueError("Музыка отключена в этой установке")
             options = {key: data[key] for key in ("volume", "step") if key in data}
             try:
                 async with asyncio.timeout(40):
@@ -87,13 +158,22 @@ def create_tool_app(config, music=None):
 
 
 @asynccontextmanager
-async def serve_tools(config):
+async def serve_tools(config, *, files=None, show_file=None):
+    if not config.openclaw_tool_modules:
+        yield None
+        return
     if not config.clawsona_tools_token:
         raise ValueError(
             "Выполните clawsona openclaw-setup для настройки локальных инструментов"
         )
-    player = YandexMusicPlayer(config) if config.music_enabled else None
-    runner = web.AppRunner(create_tool_app(config, player), access_log=None)
+    player = (
+        YandexMusicPlayer(config) if "music" in config.openclaw_tool_modules else None
+    )
+    runner = web.AppRunner(
+        create_tool_app(config, player, files=files, show_file=show_file),
+        access_log=None,
+        handler_cancellation=True,
+    )
     try:
         with stage_timer("startup_tools"):
             await runner.setup()

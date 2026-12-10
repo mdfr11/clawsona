@@ -68,6 +68,7 @@ include = [
 exclude = [
     "__pycache__", "*.pyc", "*.onnx", "*.onnx.json", "*.bin", "*.wav",
     "*.mp3", "*.part", "*.log", "*.log.*", ".DS_Store", "/website/dist", "/website/.preview",
+    "*.m4a", "*.mov", "*.mp4", "*.mkv", "*.webm", "*.whl", "*.tar.gz",
 ]
 
 [tool.hatch.build.targets.sdist.force-include]

@@ -1,5 +1,6 @@
 import asyncio
 import threading
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -51,7 +52,7 @@ def test_audio_capture_callback_puts_to_queue(mocker):
     chunk = np.zeros((1024, 1), dtype=np.int16)
     cap._sd_callback(chunk, 1024, None, None)
 
-    result = cap._q.get_nowait()
+    result, _ = cap._q.get_nowait()
     assert result.shape == chunk.shape
 
 
@@ -63,10 +64,27 @@ async def test_read_async_returns_chunk(mocker):
 
     cap = AudioCapture()
     chunk = np.zeros((1024, 1), dtype=np.int16)
-    cap._q.put(chunk)
+    cap._q.put((chunk, 0.0))
 
     result = await cap.read_async()
     np.testing.assert_array_equal(result, chunk)
+
+
+async def test_capture_filters_before_the_consumer_with_the_adc_timestamp(mocker):
+    from clawsona.audio_io import AudioCapture
+
+    filter_ = MagicMock()
+    filter_.clean.return_value = clean = np.zeros((480, 1), dtype=np.int16)
+    mocker.patch("clawsona.audio_io.perf_counter", side_effect=[20, 20.25, 20.26])
+    cap = AudioCapture(echo_filter=filter_)
+    capture = np.ones_like(clean)
+    timing = SimpleNamespace(inputBufferAdcTime=10.10, currentTime=10.15)
+    cap._sd_callback(capture, len(capture), timing, None)
+    filter_.clean.assert_not_called()
+    assert await cap.read_async() is clean
+    pcm, timestamp = filter_.clean.call_args.args
+    np.testing.assert_array_equal(pcm, capture)
+    assert timestamp == pytest.approx(19.95)
 
 
 def test_play_sync_calls_sounddevice(mocker):
@@ -114,7 +132,7 @@ def test_callback_queue_is_bounded_and_keeps_newest():
     assert cap._q.qsize() == cap._q.maxsize
     latest = None
     while not cap._q.empty():
-        latest = cap._q.get_nowait()
+        latest, _ = cap._q.get_nowait()
     assert latest[0, 0] == 199
 
 

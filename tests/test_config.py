@@ -1,9 +1,8 @@
 import pytest
 from pydantic import ValidationError
 
-from clawsona.chat import create_chat_client
 from clawsona.config import Settings
-from clawsona.openclaw_client import OpenClawClient
+from clawsona.openclaw_client import OpenClawClient, create_chat_client
 
 
 def test_settings_repr_excludes_credentials():
@@ -11,7 +10,6 @@ def test_settings_repr_excludes_credentials():
         name: f"private-value-{index}"
         for index, name in enumerate(
             (
-                "llm_api_key",
                 "deepseek_api_key",
                 "openclaw_gateway_token",
                 "clawsona_tools_token",
@@ -25,51 +23,84 @@ def test_settings_repr_excludes_credentials():
     assert all(value not in repr(config) for value in credentials.values())
 
 
-def test_local_config_requires_no_cloud_speech_keys(monkeypatch):
+def test_local_speech_requires_no_cloud_speech_keys(monkeypatch):
     for name in (
         "DEEPSEEK_API_KEY",
         "DEEPGRAM_API_KEY",
-        "LLM_API_KEY",
     ):
         monkeypatch.delenv(name, raising=False)
-    config = Settings(_env_file=None, llm_provider="ollama")
+    config = Settings(_env_file=None, openclaw_gateway_token="gateway-test")
     assert config.stt_provider == "local"
     assert config.tts_provider == "piper"
     assert config.follow_up_without_name is True
     assert config.conversation_timeout_s == 120
-    assert config.chat_url == "http://localhost:11434/v1"
-    assert create_chat_client(config).model == "qwen2.5:3b"
+    assert create_chat_client(config).model == "openclaw/clawsona"
 
 
 def test_default_agent_is_openclaw():
     config = Settings(_env_file=None, openclaw_gateway_token="gateway-test")
-    assert config.llm_provider == "openclaw"
     client = create_chat_client(config)
     assert isinstance(client, OpenClawClient)
     assert client.base_url == config.openclaw_url
     assert client.model == f"openclaw/{config.openclaw_agent}"
 
 
-def test_only_selected_provider_needs_key():
-    config = Settings(
-        _env_file=None, llm_provider="deepseek", deepseek_api_key="", llm_api_key=""
-    )
-    with pytest.raises(ValueError, match="DEEPSEEK_API_KEY"):
+def test_chat_client_requires_only_the_gateway_key():
+    config = Settings(_env_file=None, deepseek_api_key="", openclaw_gateway_token="")
+    with pytest.raises(ValueError, match="openclaw-setup"):
         create_chat_client(config)
-    config.deepseek_api_key = "test"
+    config.openclaw_gateway_token = "test"
     create_chat_client(config)
+
+
+def test_legacy_direct_model_settings_do_not_change_the_gateway(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text(
+        "LLM_PROVIDER=legacy\nLLM_MODEL=legacy-model\nLLM_BASE_URL=http://ignored.test\n"
+    )
+    config = Settings(_env_file=env, openclaw_gateway_token="fixture")
+    client = create_chat_client(config)
+    assert client.model == "openclaw/clawsona"
+    assert client.base_url == "http://127.0.0.1:18791/v1"
+
+
+def test_module_list_overrides_legacy_switches(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text(
+        "MUSIC_ENABLED=true\nDISPLAY_ENABLED=true\n"
+        "CLAWSONA_MODULES= Files, SEARCH, files, weather\n"
+    )
+    config = Settings(_env_file=env)
+    assert config.clawsona_modules == ("files", "search")
+    assert config.enabled_modules == {"files", "search"}
+    assert config.openclaw_tool_modules == ("files", "search")
+
+
+def test_empty_module_list_disables_all_optional_features(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("MUSIC_ENABLED=true\nDISPLAY_ENABLED=true\nCLAWSONA_MODULES=\n")
+    assert Settings(_env_file=env).enabled_modules == frozenset()
+
+
+def test_legacy_module_switches_still_work():
+    config = Settings(_env_file=None, music_enabled=True, display_enabled=True)
+    assert config.enabled_modules == {"music", "search", "display"}
+
+
+def test_default_modules_do_not_give_openclaw_file_access():
+    assert Settings(_env_file=None).openclaw_tool_modules == ("search",)
 
 
 @pytest.mark.parametrize(
     "overrides",
     [
         {"sample_rate": 8000},
-        {"llm_provider": "removed-agent"},
         {"assistant_name": ""},
         {"max_utterance_s": 0},
         {"vad_threshold": 5},
         {"max_history_turns": 0},
         {"piper_voice": "../../other"},
+        {"clawsona_modules": "files,typo"},
     ],
 )
 def test_invalid_settings_are_rejected(overrides):
@@ -80,15 +111,15 @@ def test_invalid_settings_are_rejected(overrides):
 def test_paths_devices_and_url(tmp_path):
     config = Settings(
         _env_file=None,
-        llm_provider="custom",
         models_dir=tmp_path,
         input_device="2",
         output_device="",
-        llm_base_url="http://localhost:9000/v1/",
+        openclaw_url="http://localhost:9000/v1/",
+        openclaw_gateway_token="fixture",
     )
     assert config.input_device == 2
     assert config.output_device is None
-    assert config.chat_url == "http://localhost:9000/v1"
+    assert create_chat_client(config).base_url == "http://localhost:9000/v1"
     assert config.piper_model_path == tmp_path / "piper/ru_RU-denis-medium.onnx"
     assert Settings(_env_file=None, log_file="").log_file is None
 

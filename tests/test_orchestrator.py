@@ -7,10 +7,14 @@ from unittest.mock import AsyncMock, MagicMock
 import numpy as np
 import pytest
 
+from clawsona.barge_in import addressed_interruption
 from clawsona.config import Settings
+from clawsona.display import DisplayState
+from clawsona.file_actions import FileActions, FileCommand, FileResult
 from clawsona.music_commands import MusicCommand
 from clawsona.orchestrator import Orchestrator
 from clawsona.prompts import VOICE_INPUT_INSTRUCTIONS
+from clawsona.timing import mark_first_audio
 from clawsona.vad import CHUNK_SIZE, VADDetector
 from clawsona.wakeword import WakeWordDetector
 
@@ -20,7 +24,6 @@ def make_orchestrator(**overrides):
         _env_file=None,
         **(
             {
-                "llm_provider": "deepseek",
                 "assistant_name": "Мира",
                 "assistant_aliases": ["Mira", "Meera"],
                 "barge_in_enabled": False,
@@ -44,6 +47,218 @@ def make_orchestrator(**overrides):
     return Orchestrator(config, audio, wake, vad, stt, chat, tts)
 
 
+async def test_file_tool_keeps_note_context_until_conversation_reset(tmp_path):
+    orch = make_orchestrator(max_history_turns=1, clawsona_modules=("files", "display"))
+    path = tmp_path / "summary.md"
+    first = "Договорились встретиться в десять."
+    latest = "Я принесу проект плана. Сохрани конспект."
+
+    async def summarize(messages):
+        assert messages[-1]["content"].count(first) == 1
+        assert messages[-1]["content"].count(latest) == 1
+        yield "# Договорённости\nВстреча в десять. Принести план."
+
+    files = FileActions(tmp_path / "exports", summarize)
+    orch._files = files
+    orch._display = DisplayState(orch._config)
+    await orch._think_and_speak(first)
+
+    command = FileCommand(action="notes", destination=str(path))
+
+    async def stream(messages):
+        result = await files.run(command)
+        assert result.path == path.resolve()
+        assert result.text.endswith("Принести план.")
+        yield result.voice
+
+    orch._chat.chat_stream = stream
+    await orch._think_and_speak(latest)
+    orch._display.show_file(FileResult("Сохранено.", path.name, path.read_text(), path))
+    orch.reset_conversation()
+    assert (await files.run(command)).voice == "Текста для конспекта пока нет."
+    assert orch._display.snapshot()["file"] is None
+    assert path.is_file()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_natural_file_request_reaches_openclaw(enabled):
+    orch = make_orchestrator(clawsona_modules=("files",) if enabled else ())
+    orch._listen_and_transcribe = AsyncMock(
+        return_value="Мира, набросай список тем для урока и оставь его на рабочем столе."
+    )
+
+    async def stream(messages):
+        assert messages[-1]["content"] == (
+            "набросай список тем для урока и оставь его на рабочем столе."
+        )
+        assert ("clawsona_files" in messages[0]["content"]) is enabled
+        yield "Хорошо."
+
+    orch._chat.chat_stream = stream
+    await orch._handle_turn(False, 0, False, MagicMock())
+    orch._tts.speak.assert_awaited_once_with("Хорошо.")
+
+
+async def test_dialogue_language_guides_followups_and_expires_with_the_window():
+    orch = make_orchestrator()
+    orch._think_and_speak = AsyncMock()
+    turns = [
+        ("Мира, давай поговорим на английском.", "ru", None),
+        ("Could you give me an example?", None, "en"),
+        ("Да.", "ru", "en"),
+        ("Давай разберём это ещё раз.", "ru", "en"),
+        ("Повтори, пожалуйста.", None, "ru"),
+        ("Background conversation", "en", None),
+    ]
+    orch._vad.process_chunk.side_effect = ("speech_start", "speech_end") * len(turns)
+
+    async def recognize(audio, *, preferred_language=None):
+        transcript, confident, expected = next(inputs)
+        assert preferred_language == expected
+        orch._stt.last_confident_language = confident
+        return transcript
+
+    inputs = iter(turns)
+    orch._stt.transcribe_buffer.side_effect = recognize
+    deadline = await orch._handle_turn(False, 0, False, MagicMock())
+    for _ in turns[1:-1]:
+        deadline = await orch._handle_turn(True, deadline, False, MagicMock())
+
+    result = MagicMock()
+    await orch._handle_turn(False, 0, False, result)
+    assert result.result == "not_addressed"
+    assert orch._conversation_language is None
+    assert orch._think_and_speak.await_count == len(turns) - 1
+
+
+async def test_named_english_question_guides_reply_despite_weak_language_score():
+    orch = make_orchestrator(tts_provider="elevenlabs")
+    orch._listen_and_transcribe = AsyncMock(return_value="Mira, how are you?")
+    orch._stt.last_language = "en"
+    orch._stt.last_language_probability = 0.208
+    orch._stt.last_confident_language = None
+    requests = []
+
+    async def stream(messages):
+        requests.append(messages)
+        yield "I'm doing well. How about you?"
+
+    orch._chat.chat_stream = stream
+    await orch._handle_turn(False, 0, False, MagicMock())
+
+    assert orch._conversation_language == "en"
+    assert requests[0][-1]["content"] == "how are you?"
+    system = requests[0][0]["content"]
+    assert "Для текущей голосовой реплики дай ответ на английском" in system
+    orch._tts.speak.assert_awaited_once_with("I'm doing well. How about you?")
+
+
+async def test_display_stays_idle_until_address_and_speaks_on_first_audio():
+    orch = make_orchestrator()
+    display = orch._display = DisplayState(orch._config)
+
+    async def recognize(_audio):
+        assert display.phase == "idle"
+        return "Разговор в комнате"
+
+    orch._vad.process_chunk.side_effect = ("speech_start", "speech_end")
+    orch._stt.transcribe_buffer.side_effect = recognize
+    turn = MagicMock()
+    assert await orch._handle_turn(False, 0, False, turn) == 0
+    assert turn.result == "not_addressed"
+    assert display.caption == ""
+    orch._tts.speak.assert_not_awaited()
+
+    async def speak(text):
+        if text == "Привет.":
+            assert display.phase == "thinking"
+            assert display.caption == "Первый вопрос"
+        await asyncio.to_thread(mark_first_audio)
+        await asyncio.sleep(0)
+        assert display.phase == "speaking"
+        assert display.caption == text
+
+    orch._tts.speak.side_effect = speak
+    await orch._think_and_speak("Первый вопрос")
+    assert orch._tts.speak.await_count == 2
+
+
+async def test_display_mute_closes_capture_and_unmute_opens_a_new_one():
+    orch = make_orchestrator()
+    display = orch._display = DisplayState(orch._config)
+    opened = asyncio.Event()
+
+    async def read():
+        opened.set()
+        await asyncio.Event().wait()
+
+    orch._audio.read_async.side_effect = read
+    run = asyncio.create_task(orch.run())
+    try:
+        async with asyncio.timeout(3):
+            await opened.wait()
+            await orch.set_microphone_muted(True)
+            orch._audio.stop.assert_called_once()
+            assert display.snapshot()["phase"] == "muted"
+            assert not run.done()
+
+            opened.clear()
+            await orch.set_microphone_muted(False)
+            await opened.wait()
+            assert orch._audio.start.call_count == 2
+            assert display.snapshot()["phase"] == "idle"
+            orch._stt.transcribe_buffer.assert_not_awaited()
+    finally:
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+
+
+@pytest.mark.parametrize("barge_in", [True, False])
+async def test_screen_interrupt_stops_playback_without_a_voice_match(barge_in):
+    orch = make_orchestrator(barge_in_enabled=barge_in)
+    display = orch._display = DisplayState(orch._config)
+    playback_started, playback_closed = asyncio.Event(), asyncio.Event()
+    listener_started, listener_closed = asyncio.Event(), asyncio.Event()
+
+    async def speak(text):
+        mark_first_audio()
+        playback_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            playback_closed.set()
+
+    async def listen(notify, reference, **_):
+        listener_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            listener_closed.set()
+
+    orch._listen_and_transcribe = AsyncMock(return_value="Мира, первый вопрос")
+    orch._barge_listener = MagicMock(listen=listen)
+    orch._tts.speak.side_effect = speak
+    result = MagicMock()
+    turn = asyncio.create_task(orch._handle_turn(False, 0, False, result))
+    try:
+        async with asyncio.timeout(3):
+            await playback_started.wait()
+            if barge_in:
+                await listener_started.wait()
+            orch.interrupt_reply()
+            assert display.phase == "stopping"
+            deadline = await turn
+    finally:
+        turn.cancel()
+        await asyncio.gather(turn, return_exceptions=True)
+
+    assert deadline > asyncio.get_running_loop().time()
+    assert playback_closed.is_set()
+    assert listener_closed.is_set() is barge_in
+    assert result.result == "interrupted"
+    assert orch._pending_transcript is None
+
+
 @pytest.mark.asyncio
 async def test_barge_in_cancels_output_and_generation_then_handles_complete_new_input():
     orch = make_orchestrator(barge_in_enabled=True, follow_up_without_name=False)
@@ -60,12 +275,13 @@ async def test_barge_in_cancels_output_and_generation_then_handles_complete_new_
             generator_closed.set()
 
     async def speak(text):
+        mark_first_audio()
         try:
             await asyncio.Event().wait()
         finally:
             output_stopped.set()
 
-    async def listen(notify, reference):
+    async def listen(notify, reference, **_):
         assert "старый ответ" in reference()
         notify()
         await asyncio.wait_for(output_stopped.wait(), 1)
@@ -102,7 +318,9 @@ async def test_barge_in_cancels_output_and_generation_then_handles_complete_new_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("transcript", ["Мира", "Мира, стоп", "Mira, wait"])
+@pytest.mark.parametrize(
+    "transcript", ["Мира", "Мира, стоп", "Mira, wait", "Mira, wait. I'm sorry."]
+)
 async def test_name_or_silence_interrupts_without_ack_or_music_control(transcript):
     orch = make_orchestrator(barge_in_enabled=True)
     stopped = asyncio.Event()
@@ -113,7 +331,7 @@ async def test_name_or_silence_interrupts_without_ack_or_music_control(transcrip
         finally:
             stopped.set()
 
-    async def listen(notify, reference):
+    async def listen(notify, reference, **_):
         notify()
         await asyncio.wait_for(stopped.wait(), 1)
         return transcript
@@ -172,7 +390,7 @@ async def test_barge_in_preserves_music_speech_guard_until_user_finishes():
         finally:
             stopped.set()
 
-    async def listen(notify, reference):
+    async def listen(notify, reference, **_):
         notify()
         await asyncio.wait_for(stopped.wait(), 1)
         assert depth > 0
@@ -213,8 +431,64 @@ async def test_music_stop_is_executed_locally_without_a_model_call():
     orch._think_and_speak.assert_not_awaited()
     orch._tts.speak.assert_awaited_once_with("Музыка на паузе.")
     assert turn.result == "music_control"
-    assert deadline > asyncio.get_running_loop().time()
+    assert deadline == 0
     assert events[0] == "pause" and events[-1] == "resume"
+
+
+@pytest.mark.asyncio
+async def test_pausing_music_does_not_activate_background_conversation():
+    orch = make_orchestrator()
+    orch._music = MagicMock(is_audible=True, has_playback_context=True)
+    orch._music.pause_for_speech = _empty_context
+
+    async def pause(action, **kwargs):
+        assert action == "pause"
+        orch._music.is_audible = False
+        return {"status": "paused", "track": {"title": "test"}}
+
+    orch._music.command = AsyncMock(side_effect=pause)
+    orch._listen_and_transcribe = AsyncMock(
+        side_effect=[
+            "Мира, пауза",
+            "Алло, да, привет",
+            "Mm-hmm",
+            "Ой блин",
+            "Мира, давай поговорим",
+            asyncio.CancelledError(),
+        ]
+    )
+    orch._think_and_speak = AsyncMock()
+    with pytest.raises(asyncio.CancelledError):
+        await orch.run()
+    orch._music.command.assert_awaited_once_with("pause")
+    orch._think_and_speak.assert_awaited_once_with("давай поговорим")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("follow_up,expected", [(True, 1000.0), (False, 0.0)])
+async def test_music_control_preserves_existing_chat_deadline_without_extending_it(
+    follow_up, expected
+):
+    orch = make_orchestrator(follow_up_without_name=follow_up)
+    orch._music = MagicMock(is_audible=True, has_playback_context=True)
+    orch._listen_and_transcribe = AsyncMock(return_value="Мира, громче")
+    orch._control_music = AsyncMock()
+    result = await orch._handle_turn(True, 1000.0, False, MagicMock())
+    assert result == expected
+
+
+@pytest.mark.asyncio
+async def test_interrupting_a_music_ack_can_open_a_new_question_window():
+    orch = make_orchestrator()
+    orch._music = MagicMock(is_audible=True, has_playback_context=True)
+    orch._listen_and_transcribe = AsyncMock(return_value="Мира, громче")
+
+    async def interrupted(*args):
+        orch._interrupted_reply = True
+
+    orch._control_music = AsyncMock(side_effect=interrupted)
+    result = await orch._handle_turn(False, 0.0, False, MagicMock())
+    assert result > asyncio.get_running_loop().time()
 
 
 @pytest.mark.asyncio
@@ -497,8 +771,8 @@ async def test_tts_begins_before_model_finishes_and_generation_continues():
 
 @pytest.mark.asyncio
 async def test_openclaw_final_reply_uses_one_tts_call_and_prepares_while_model_waits():
-    orch = make_orchestrator(tts_provider="elevenlabs")
-    orch._config.llm_provider = "openclaw"
+    orch = make_orchestrator(tts_provider="elevenlabs", barge_in_enabled=True)
+    orch._barge_listener = MagicMock(listen=AsyncMock())
     prepared = asyncio.Event()
     closed = asyncio.Event()
 
@@ -527,6 +801,36 @@ async def test_openclaw_final_reply_uses_one_tts_call_and_prepares_while_model_w
     orch._tts.speak.assert_awaited_once_with(final.strip())
     assert closed.is_set()
     assert orch._conversation_history[-1]["content"] == final
+
+
+@pytest.mark.parametrize("provider", ["piper", "elevenlabs"])
+async def test_stop_matches_spoken_clip_instead_of_future_text(provider):
+    orch = make_orchestrator(tts_provider=provider, barge_in_enabled=True)
+    started = asyncio.Event()
+    first = "Сначала объясню правило."
+
+    async def stream(messages):
+        yield first + " Позже скажи стоп."
+
+    async def speak(text):
+        assert text == first
+        mark_first_audio()
+        started.set()
+        await asyncio.Future()
+
+    async def listen(notify, reference, **_):
+        await started.wait()
+        assert reference() == first
+        assert addressed_interruption("Стоп.", reference(), orch._wakeword) == "Стоп."
+        notify()
+        return "Мира"
+
+    orch._chat.chat_stream = stream
+    orch._tts.speak.side_effect = speak
+    orch._barge_listener = MagicMock(listen=listen)
+    await asyncio.wait_for(orch._think_and_speak("Объясни правило"), 2)
+    assert orch._interrupted_reply
+    orch._tts.speak.assert_awaited_once_with(first)
 
 
 @pytest.mark.asyncio
@@ -652,7 +956,7 @@ async def test_full_conversation_preserves_context_until_explicit_reset():
             None,
             "Мира, приведи пример",
             "Мира, новый разговор",
-            "Стоп",
+            "До свидания",
             asyncio.CancelledError(),
         ]
     )
@@ -668,6 +972,7 @@ async def test_full_conversation_preserves_context_until_explicit_reset():
     assert len(received) == 3  # two questions + model-selected reset greeting
     assert any(m["content"] == "что такое дробь?" for m in received[1])
     assert not any(m["content"] == "что такое дробь?" for m in received[2])
+    orch._chat.reset_session.assert_called_once()
 
 
 @pytest.mark.asyncio

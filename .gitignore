@@ -15,6 +15,11 @@ __pycache__/
 !website/media/hello-ru.mp3
 !website/media/hello-en.mp3
 *.pcm
+*.m4a
+*.mov
+*.mp4
+*.mkv
+*.webm
 logs/
 *.log
 *.log.*
@@ -25,6 +30,8 @@ htmlcov/
 coverage.xml
 dist/
 build/
+*.whl
+*.tar.gz
 *.egg-info/
 models/
 .openclaw*/

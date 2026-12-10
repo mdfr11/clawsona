@@ -44,15 +44,35 @@ async def prepare_models(config, only="all") -> None:
             print(f"Условия голоса: {card.name}", flush=True)
             await download_file(base.rsplit("/", 1)[0] + "/MODEL_CARD", card)
     if only in {"all", "stt"} and config.stt_provider == "local":
-        # Plain HTTPS avoids an additional CAS/Xet transport and its network
-        # requirements. Users can opt back in with HF_HUB_DISABLE_XET=0.
-        os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
-        from faster_whisper.utils import download_model
-
-        print(f"Подготовка Whisper {config.whisper_model}", flush=True)
-        await asyncio.to_thread(
-            download_model,
-            config.whisper_model,
-            output_dir=str(config.whisper_model_path),
-        )
+        if config.whisper_backend == "whisper_cpp":
+            await prepare_whisper_cpp(config)
+        else:
+            await prepare_faster_whisper(config)
     print("Модели подготовлены. Следующий шаг: clawsona doctor", flush=True)
+
+
+async def prepare_whisper_cpp(config):
+    path = config.whisper_cpp_model_path
+    if path.is_file() and path.stat().st_size:
+        return
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    from huggingface_hub import hf_hub_download
+
+    print(f"Подготовка Whisper {config.whisper_cpp_model} для whisper.cpp", flush=True)
+    await asyncio.to_thread(
+        hf_hub_download, "ggerganov/whisper.cpp", path.name, local_dir=path.parent
+    )
+
+
+async def prepare_faster_whisper(config):
+    # Plain HTTPS avoids an additional CAS/Xet transport and its network
+    # requirements. Users can opt back in with HF_HUB_DISABLE_XET=0.
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    from faster_whisper.utils import download_model
+
+    print(f"Подготовка Whisper {config.whisper_model}", flush=True)
+    await asyncio.to_thread(
+        download_model,
+        config.whisper_model,
+        output_dir=str(config.whisper_model_path),
+    )

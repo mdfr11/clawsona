@@ -3,13 +3,22 @@
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
+_CORRELATION_ID = re.compile(r"[A-Za-z0-9._:-]{1,160}")
+
+
+def correlation_id(value: object) -> str | None:
+    if isinstance(value, str) and _CORRELATION_ID.fullmatch(value):
+        return value
+    return None
 
 
 @dataclass
@@ -23,6 +32,18 @@ class TurnTiming:
 
 _turn: ContextVar[TurnTiming | None] = ContextVar("clawsona_turn", default=None)
 _fields: ContextVar[dict] = ContextVar("clawsona_timing_fields", default={})
+_on_audio: ContextVar[Callable[[], None] | None] = ContextVar(
+    "clawsona_on_audio", default=None
+)
+
+
+@contextmanager
+def observe_audio_start(callback):
+    token = _on_audio.set(callback)
+    try:
+        yield
+    finally:
+        _on_audio.reset(token)
 
 
 @contextmanager
@@ -98,6 +119,9 @@ def stage_timer(stage: str, **fields):
         )
         raise
     finally:
+        outcome = fields.pop("status", "ok")
+        if status == "ok":
+            status = outcome
         log_timing(stage, time.perf_counter() - started, status=status, **fields)
 
 
@@ -133,6 +157,8 @@ def mark_capture_complete() -> None:
 
 def mark_first_audio() -> None:
     """First PCM handed to the output device; this excludes hardware latency."""
+    if callback := _on_audio.get():
+        callback()
     turn = _turn.get()
     if turn is None or turn.first_audio is not None:
         return

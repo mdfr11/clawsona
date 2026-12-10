@@ -7,10 +7,29 @@ import secrets
 import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.parse import urlparse
 
+from clawsona.modules import OPENCLAW_TOOLS
 from clawsona.prompts import AGENT_SYSTEM_PROMPT
 from clawsona.timing import stage_timer
+
+_WORKSPACE_AGENT_INSTRUCTIONS = (
+    "Следуй SOUL.md. Используй доступные инструменты по назначению. "
+    "Сообщай об успехе только после подтверждения инструмента.\n"
+)
+_RETIRED_WEATHER_INSTRUCTIONS = {
+    "SOUL.md": (
+        "Ты работаешь через OpenClaw. Для актуальной погоды используй clawsona_weather,\n"
+        "для поиска в интернете clawsona_search. ",
+        "Ты работаешь через OpenClaw. Для актуальных сведений используй доступный веб-поиск.\n",
+    ),
+    "AGENTS.md": (
+        "Следуй SOUL.md. Для погоды, поиска и музыки используй только доступные инструменты. "
+        "Не заявляй об успехе при ошибке инструмента.\n",
+        _WORKSPACE_AGENT_INSTRUCTIONS,
+    ),
+}
 
 
 def update_env(values, path=Path(".env")):
@@ -45,7 +64,102 @@ def child_env(config):
         "DEEPSEEK_API_KEY": config.deepseek_api_key,
         "OPENCLAW_GATEWAY_TOKEN": config.openclaw_gateway_token,
         "CLAWSONA_TOOLS_TOKEN": config.clawsona_tools_token,
+        "CLAWSONA_OPENCLAW_MODULES": ",".join(config.openclaw_tool_modules),
     }
+
+
+def _enabled_tools(config):
+    return [OPENCLAW_TOOLS[module] for module in config.openclaw_tool_modules]
+
+
+def _add_notes_agent(config, agents, root):
+    if "files" not in config.enabled_modules:
+        return False
+    for agent in agents:
+        if agent["id"] == config.openclaw_notes_agent:
+            if "*" not in agent.get("tools", {}).get("deny", []):
+                raise ValueError(
+                    "Для агента конспектов OpenClaw задайте tools.deny=['*']"
+                )
+            return False
+    workspace = root / "notes-workspace"
+    workspace.mkdir(exist_ok=True)
+    agents.append(
+        {
+            "id": config.openclaw_notes_agent,
+            "name": "ClawSona Notes",
+            "workspace": str(workspace),
+            "skills": [],
+            "tools": {"deny": ["*"]},
+        }
+    )
+    return True
+
+
+def _replace_if_unchanged(path, source, updated):
+    handle = NamedTemporaryFile(
+        mode="w", dir=path.parent, encoding="utf-8", delete=False
+    )
+    temporary = Path(handle.name)
+    try:
+        with handle:
+            handle.write(updated)
+        if not path.is_symlink() and path.read_text(encoding="utf-8") == source:
+            temporary.replace(path)
+    except FileNotFoundError:
+        return
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _sync_workspace_instructions(workspace):
+    if workspace.is_symlink():
+        return
+    for filename, (old, new) in _RETIRED_WEATHER_INSTRUCTIONS.items():
+        path = workspace / filename
+        if not path.is_file() or path.is_symlink():
+            continue
+        source = path.read_text(encoding="utf-8")
+        if old in source:
+            _replace_if_unchanged(path, source, source.replace(old, new, 1))
+
+
+def _sync_tool_modules(config):
+    """Refresh tools and workspace instructions in the managed profile."""
+    target = profile_dir(config) / "openclaw.json"
+    try:
+        source = target.read_text()
+        data = json.loads(source)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return
+    if not isinstance(data, dict):
+        return
+    agents = data.get("agents", {}).get("list", [])
+    entries = data.get("plugins", {}).get("entries", {})
+    tools = data.get("tools", {})
+    previous = tools.get("allow")
+    if (
+        not agents
+        or agents[0].get("id") != config.openclaw_agent
+        or "clawsona-tools" not in entries
+        or not isinstance(previous, list)
+    ):
+        return
+    _sync_workspace_instructions(target.parent / "workspace")
+    managed = {*OPENCLAW_TOOLS.values(), "clawsona_weather"}
+    allowed = [
+        tool
+        for tool in previous
+        if not isinstance(tool, str) or tool.lower() not in managed
+    ]
+    allowed.extend(_enabled_tools(config))
+    agent_added = _add_notes_agent(config, agents, target.parent)
+    if previous == allowed and not agent_added:
+        return
+    tools["allow"] = allowed
+    _replace_if_unchanged(
+        target, source, json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    )
 
 
 def archive_default_workspace_templates(workspace, templates=None):
@@ -177,8 +291,7 @@ async def prepare_openclaw(config):
         "tools": {
             "allow": [
                 "session_status",
-                "clawsona_weather",
-                "clawsona_search",
+                *_enabled_tools(config),
             ],
             "deny": [
                 "exec",
@@ -196,14 +309,11 @@ async def prepare_openclaw(config):
         },
         "cron": {"enabled": False},
     }
-    if config.music_enabled:
-        data["tools"]["allow"].append("clawsona_music")
+    _add_notes_agent(config, data["agents"]["list"], root)
     target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
     target.chmod(0o600)
     (workspace / "SOUL.md").write_text(AGENT_SYSTEM_PROMPT)
-    (workspace / "AGENTS.md").write_text(
-        "Следуй SOUL.md. Для погоды, поиска и музыки используй только доступные инструменты. Не заявляй об успехе при ошибке инструмента.\n"
-    )
+    (workspace / "AGENTS.md").write_text(_WORKSPACE_AGENT_INSTRUCTIONS)
     archived = archive_default_workspace_templates(workspace)
     if archived:
         print(
@@ -213,9 +323,6 @@ async def prepare_openclaw(config):
         )
     update_env(
         {
-            "LLM_PROVIDER": "openclaw",
-            "LLM_MODEL": "",
-            "LLM_BASE_URL": "",
             "OPENCLAW_GATEWAY_TOKEN": config.openclaw_gateway_token,
             "CLAWSONA_TOOLS_TOKEN": config.clawsona_tools_token,
             "ASSISTANT_NAME": config.assistant_name,
@@ -234,8 +341,10 @@ async def prepare_openclaw(config):
 
 
 async def run_gateway(config):
+    args = command(config)
+    _sync_tool_modules(config)
     process = await asyncio.create_subprocess_exec(
-        *command(config), "gateway", "run", env=child_env(config)
+        *args, "gateway", "run", env=child_env(config)
     )
     try:
         code = await process.wait()
@@ -274,6 +383,7 @@ async def ensure_gateway(config):
         already_running = await listening()
         metrics["already_running"] = already_running
     if already_running:
+        _sync_tool_modules(config)
         yield
         return
     task = asyncio.create_task(run_gateway(config))

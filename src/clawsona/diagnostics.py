@@ -5,7 +5,7 @@ import shutil
 import time
 import wave
 
-from clawsona.chat import create_chat_client
+from clawsona.openclaw_client import create_chat_client
 
 
 async def doctor(config, check_llm=False, check_audio=True, check_speech=False) -> int:
@@ -25,15 +25,27 @@ async def doctor(config, check_llm=False, check_audio=True, check_speech=False) 
             raise FileNotFoundError(f"{path}; выполните clawsona setup")
 
     report("Настройки модели", lambda: create_chat_client(config).model)
+    report("Модули", lambda: ", ".join(sorted(config.enabled_modules)) or "выключены")
     if config.stt_provider == "local":
         report(
-            "faster-whisper", lambda: importlib.import_module("faster_whisper") and None
+            "Silero VAD", lambda: importlib.import_module("faster_whisper.vad") and None
         )
-        for filename in ("model.bin", "config.json", "tokenizer.json"):
+        if config.whisper_backend == "whisper_cpp":
             report(
-                f"Whisper {filename}",
-                lambda name=filename: check_file(config.whisper_model_path / name),
+                "whisper-server",
+                lambda: require(
+                    shutil.which("whisper-server"), "Установите whisper-cpp"
+                ),
             )
+            report(
+                "Модель whisper.cpp", lambda: check_file(config.whisper_cpp_model_path)
+            )
+        else:
+            for filename in ("model.bin", "config.json", "tokenizer.json"):
+                report(
+                    f"Whisper {filename}",
+                    lambda name=filename: check_file(config.whisper_model_path / name),
+                )
     else:
         report("Deepgram SDK", lambda: importlib.import_module("deepgram") and None)
         report(
@@ -74,7 +86,7 @@ async def doctor(config, check_llm=False, check_audio=True, check_speech=False) 
     else:
         report("edge-tts", lambda: importlib.import_module("edge_tts") and None)
         report("FFmpeg", lambda: require(shutil.which("ffmpeg"), "Установите ffmpeg"))
-    if config.music_enabled:
+    if "music" in config.enabled_modules:
         from clawsona.yandex_auth import saved_token
 
         report(
@@ -146,7 +158,7 @@ async def check_local_speech(config) -> str:
     """Exercise real TTS → PCM resampling → STT without speakers or a microphone."""
     from faster_whisper.audio import decode_audio
 
-    from clawsona.local_speech import LocalSTT, PiperTTS
+    from clawsona.local_speech import PiperTTS, open_stt
 
     def synthesize():
         started = time.perf_counter()
@@ -187,25 +199,13 @@ async def check_local_speech(config) -> str:
         return pcm.tobytes(), time.perf_counter() - started
 
     pcm, synthesis_s = await asyncio.to_thread(synthesize)
-    stt = await asyncio.to_thread(
-        LocalSTT,
-        config.whisper_model_path,
-        cpu_threads=config.whisper_cpu_threads,
-        wake_word=config.assistant_name,
-        name_aliases=config.assistant_aliases,
-        hotwords=config.stt_hotwords,
-        beam_size=config.whisper_beam_size,
-        min_logprob=config.stt_min_logprob,
-        max_no_speech_prob=config.stt_max_no_speech_prob,
-        max_compression_ratio=config.stt_max_compression_ratio,
-        vad_threshold=config.vad_threshold,
-        min_speech_ms=config.vad_min_speech_ms,
-        language=config.stt_language,
-    )
-    started = time.perf_counter()
-    transcript = await stt.transcribe_buffer(pcm)
+    local_config = config.model_copy(update={"stt_provider": "local"})
+    async with open_stt(local_config) as stt:
+        started = time.perf_counter()
+        transcript = await stt.transcribe_buffer(pcm)
+        recognition_s = time.perf_counter() - started
     require(
         ("hello" if config.stt_language == "en" else "привет") in transcript.lower(),
         f"Не распознана тестовая фраза: {transcript!r}",
     )
-    return f"{transcript!r}; TTS {synthesis_s:.1f} с, STT {time.perf_counter() - started:.1f} с"
+    return f"{transcript!r}; TTS {synthesis_s:.1f} с, STT {recognition_s:.1f} с"

@@ -16,6 +16,7 @@ and are not bundled in the source distribution or wheel.
 | Piper (`piper-tts`) | [OHF-Voice/piper1-gpl](https://github.com/OHF-Voice/piper1-gpl), GPL-3.0-or-later; see [COPYING](https://github.com/OHF-Voice/piper1-gpl/blob/main/COPYING) |
 | sounddevice | [Repository](https://github.com/spatialaudio/python-sounddevice), MIT; PortAudio is a separate native dependency |
 | aiohttp | [Repository](https://github.com/aio-libs/aiohttp), Apache-2.0 / MIT components |
+| Lucide icons | [Lucide 0.468.0](https://github.com/lucide-icons/lucide/tree/0.468.0), ISC with portions from Feather (MIT). The display bundles seven icons and the [upstream notice](../src/clawsona/display_assets/LUCIDE-LICENSE). |
 
 This table is an overview, not a complete dependency license inventory. Installed
 packages include their own metadata and license files. Optional integrations
@@ -49,7 +50,7 @@ Verify upstream terms before commercial use or redistributing weights.
 
 ## Hosted services
 
-DeepSeek, ElevenLabs, Open-Meteo and Yandex Music are independent providers.
+DeepSeek, ElevenLabs and Yandex Music are independent providers.
 Their API/account/subscription terms, usage limits and pricing apply separately.
 An open-source ClawSona license does not include free hosted API credits,
 music rights or a provider subscription. Yandex Music uses an unofficial client

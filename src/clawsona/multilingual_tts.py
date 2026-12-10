@@ -14,9 +14,10 @@ from clawsona.timing import stage_timer
 class MultilingualPiperTTS:
     """Route Russian and English spans to their local Piper models."""
 
-    def __init__(self, russian_path, english_path, device=None):
+    def __init__(self, russian_path, english_path, device=None, *, english_speed=1.0):
         self._paths = {"ru": russian_path, "en": english_path}
         self._device = device
+        self._english_speed = english_speed
         self._voices = {"ru": PiperTTS(russian_path, device=device)}
         self._cancelled = threading.Event()
         self._last_language = "ru"
@@ -25,7 +26,10 @@ class MultilingualPiperTTS:
         if language not in self._voices:
             with stage_timer("startup_tts_language", language=language):
                 self._voices[language] = await asyncio.to_thread(
-                    PiperTTS, self._paths[language], device=self._device
+                    PiperTTS,
+                    self._paths[language],
+                    device=self._device,
+                    speed=self._english_speed,
                 )
         return self._voices[language]
 
@@ -69,9 +73,7 @@ class MultilingualPiperTTS:
                     for language, part in parts:
                         buffer = io.BytesIO()
                         with wave.open(buffer, "wb") as wav:
-                            self._voices[language]._voice.synthesize_wav(
-                                part.strip(), wav
-                            )
+                            self._voices[language].synthesize_wav(part.strip(), wav)
                         buffer.seek(0)
                         pcm = (
                             decode_audio(buffer, sampling_rate=sample_rate) * 32767

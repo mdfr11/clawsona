@@ -71,7 +71,7 @@ async def test_cancelled_whisper_check_finishes_before_model_can_be_reused(
     release, finished = threading.Event(), threading.Event()
     loop = asyncio.get_running_loop()
 
-    def decode(data):
+    def decode(data, *, preferred_language, confirmation_only):
         loop.call_soon_threadsafe(started.set)
         release.wait(3)
         finished.set()
@@ -104,6 +104,27 @@ async def test_no_speech_never_reaches_prompted_whisper(local_stt):
     assert local_stt.last_rejection_reason == "no_speech"
     local_stt._model.transcribe.assert_not_called()
     local_stt._model.detect_language.assert_not_called()
+
+
+async def test_confirmation_only_bounds_the_decoder_without_changing_normal_stt(
+    local_stt,
+):
+    audio = np.zeros(16000, dtype=np.int16).tobytes()
+    model = local_stt._model
+    model.transcribe.side_effect = [
+        (iter([segment()]), None),
+        (iter([segment()]), None),
+    ]
+    await local_stt.transcribe_buffer(audio, confirmation_only=True)
+    await local_stt.transcribe_buffer(audio)
+    confirmation, full = [call.kwargs for call in model.transcribe.call_args_list]
+    assert confirmation["beam_size"] == 1
+    assert confirmation["max_new_tokens"] == 64
+    assert confirmation["without_timestamps"] is True
+    vad = local_stt._speech_timestamps.call_args_list
+    assert vad[0].args[1].min_speech_duration_ms < vad[1].args[1].min_speech_duration_ms
+    assert full["beam_size"] == 5
+    assert full["max_new_tokens"] is None
 
 
 @pytest.mark.asyncio
@@ -139,6 +160,32 @@ async def test_auto_language_is_limited_to_supported_russian_and_english(local_s
     assert local_stt._model.transcribe.call_args.kwargs["language"] == "ru"
 
 
+@pytest.mark.parametrize(
+    "russian,english,expected,confident",
+    [
+        (0.51, 0.41, "en", None),
+        (0.82, 0.15, "ru", "ru"),
+        (0.23, 0.08, "en", None),
+        (0.13, 0.02, "en", None),
+        (0.29, 0.005, "ru", None),
+    ],
+)
+async def test_auto_language_uses_preference_only_on_ambiguous_audio(
+    local_stt, russian, english, expected, confident
+):
+    local_stt._model.detect_language.return_value = (
+        "ru",
+        russian,
+        [("ru", russian), ("en", english)],
+    )
+    await local_stt.transcribe_buffer(
+        np.zeros(16000, dtype=np.int16).tobytes(), preferred_language="en"
+    )
+    local_stt._model.transcribe.assert_called_once()
+    assert local_stt._model.transcribe.call_args.kwargs["language"] == expected
+    assert local_stt.last_confident_language == confident
+
+
 @pytest.mark.parametrize("language,expected_prompt", [("ru", "Мира."), ("en", "Mira.")])
 @pytest.mark.asyncio
 async def test_custom_identity_reaches_language_specific_asr_prompt(
@@ -153,7 +200,9 @@ async def test_custom_identity_reaches_language_specific_asr_prompt(
 @pytest.mark.asyncio
 async def test_explicit_language_skips_detection(local_stt):
     local_stt._language = "en"
-    await local_stt.transcribe_buffer(np.zeros(16000, dtype=np.int16).tobytes())
+    await local_stt.transcribe_buffer(
+        np.zeros(16000, dtype=np.int16).tobytes(), preferred_language="ru"
+    )
     local_stt._model.detect_language.assert_not_called()
     assert local_stt._model.transcribe.call_args.kwargs["language"] == "en"
 
@@ -189,6 +238,10 @@ async def test_confirmed_speech_keeps_preroll_and_pauses_for_name_recognition(
     ]
     audio = np.arange(8, dtype=np.int16)
     assert await local_stt.transcribe_buffer(audio.tobytes()) == "Привет"
+    np.testing.assert_allclose(
+        local_stt._model.detect_language.call_args.kwargs["audio"],
+        audio[1:6] / 32768.0,
+    )
     np.testing.assert_allclose(
         local_stt._model.transcribe.call_args.args[0], audio / 32768.0
     )
@@ -231,6 +284,7 @@ async def test_piper_streams_pcm_to_configured_device(tmp_path, mocker):
     voice_class = mocker.patch("piper.PiperVoice")
     voice = voice_class.load.return_value
     voice.config.sample_rate = 22050
+    voice.config.length_scale = 1.1
     voice.synthesize.return_value = iter(
         [
             SimpleNamespace(
@@ -239,8 +293,10 @@ async def test_piper_streams_pcm_to_configured_device(tmp_path, mocker):
         ]
     )
     stream_class = mocker.patch("clawsona.local_speech.sd.OutputStream")
-    tts = PiperTTS(path, device=3)
-    await tts.speak("Привет")
+    tts = PiperTTS(path, device=3, speed=0.8)
+    await tts.speak("Hello")
+    synthesis = voice.synthesize.call_args.kwargs["syn_config"]
+    assert synthesis.length_scale == pytest.approx(1.375)
     stream_class.assert_called_once_with(
         samplerate=22050, channels=1, dtype="int16", device=3
     )
@@ -260,7 +316,8 @@ async def test_piper_reports_compute_separately_from_audio_wait(
     clock = SimpleNamespace(now=0.0)
     mocker.patch("clawsona.timing.time.perf_counter", side_effect=lambda: clock.now)
 
-    def synthesize(text):
+    def synthesize(text, *, syn_config):
+        assert syn_config is None
         clock.now += 0.2
         yield SimpleNamespace(
             audio_int16_bytes=np.zeros(16000, dtype=np.int16).tobytes()
@@ -294,7 +351,7 @@ async def test_wav_export_never_opens_speakers(tmp_path, mocker):
     path.with_suffix(".onnx.json").write_text("{}")
     voice = mocker.patch("piper.PiperVoice").load.return_value
 
-    def synthesize_wav(text, wav):
+    def synthesize_wav(text, wav, *, syn_config):
         wav.setnchannels(1)
         wav.setsampwidth(2)
         wav.setframerate(16000)

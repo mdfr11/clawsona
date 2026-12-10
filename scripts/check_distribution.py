@@ -8,6 +8,39 @@ import zipfile
 from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
 
+_LOCAL_DIRECTORIES = {
+    ".git",
+    ".venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".preview",
+    "build",
+    "dist",
+    "logs",
+    "models",
+    "sessions",
+}
+_LOCAL_SUFFIXES = (
+    ".onnx",
+    ".onnx.json",
+    ".bin",
+    ".safetensors",
+    ".wav",
+    ".mp3",
+    ".pcm",
+    ".m4a",
+    ".mov",
+    ".mp4",
+    ".mkv",
+    ".webm",
+    ".whl",
+    ".tar.gz",
+    ".log",
+    ".pyc",
+    ".part",
+)
+
 
 def require(condition, message):
     if not condition:
@@ -26,8 +59,7 @@ def check_members(names):
         )
         require(
             not any(
-                part in {".git", ".venv", "__pycache__", "logs", "models", "sessions"}
-                or part.startswith(".openclaw")
+                part in _LOCAL_DIRECTORIES or part.startswith(".openclaw")
                 for part in path.parts
             ),
             f"Runtime state in archive: {name}",
@@ -38,26 +70,10 @@ def check_members(names):
             f"Private environment file in archive: {name}",
         )
         require(
-            path.name != "yandex-auth.json"
-            and (
-                public_sample
-                or not path.name.endswith(
-                    (
-                        ".onnx",
-                        ".onnx.json",
-                        ".bin",
-                        ".safetensors",
-                        ".wav",
-                        ".mp3",
-                        ".pcm",
-                        ".log",
-                        ".pyc",
-                        ".part",
-                    )
-                )
-            )
+            path.name not in {"yandex-auth.json", ".DS_Store"}
+            and (public_sample or not path.name.endswith(_LOCAL_SUFFIXES))
             and ".log." not in path.name,
-            f"Local model, recording or log in archive: {name}",
+            f"Local credential or generated file in archive: {name}",
         )
 
 
@@ -74,6 +90,12 @@ def check_distribution(directory):
         required = {
             "clawsona/main.py",
             "clawsona/__main__.py",
+            "clawsona/display_assets/index.html",
+            "clawsona/display_assets/display.css",
+            "clawsona/display_assets/display.js",
+            "clawsona/display_assets/mark.svg",
+            "clawsona/display_assets/icons.svg",
+            "clawsona/display_assets/LUCIDE-LICENSE",
             "clawsona/openclaw_plugin/index.js",
             "clawsona/openclaw_plugin/openclaw.plugin.json",
             "clawsona/openclaw_plugin/package.json",

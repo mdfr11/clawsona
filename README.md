@@ -26,7 +26,7 @@ voice, and let OpenClaw manage the conversation, context and tools.
 | Talk things through | Learn out loud | Ask about the world | Music & more |
 | --- | --- | --- | --- |
 | “Mira, explain why the sky is blue.” | “Teach me a little Spanish.” | “What's the weather in Paris?” | “Play some jazz.” |
-| Ask a follow-up without repeating the name. | Learn with voice-aware model instructions. Local speech supports RU/EN; other pronunciations need a suitable voice. | Let OpenClaw choose the weather or search tool. | Optional Yandex Music is experimental. More actions require the corresponding OpenClaw tools. |
+| Ask a follow-up without repeating the name. | Learn with voice-aware model instructions. Local speech supports RU/EN; other pronunciations need a suitable voice. | OpenClaw searches the web for current information. | Optional Yandex Music is experimental. More actions require the corresponding OpenClaw tools. |
 
 These are example prompts, not prerecorded model results. Recognition and
 responses depend on your device, selected model and providers.
@@ -52,14 +52,13 @@ default and does not require a speech subscription.
 
 - **Local ears:** Silero VAD and faster-whisper on CPU.
 - **Your identity:** configurable name and aliases, plus natural follow-up turns.
-- **One agent:** OpenClaw handles context, model requests and bounded tools.
+- **OpenClaw:** conversation context, model requests and bounded tools.
 - **Your voice:** local bilingual Piper, or optional ElevenLabs streaming TTS.
 - **Visible performance:** readable timings for recording, recognition, model and playback.
 
 The default setup uses the official DeepSeek API through a separate OpenClaw
-profile. Weather uses Open-Meteo without another API key; search uses the DeepSeek
-key. No hosted speech service is required. Direct DeepSeek, Ollama and compatible
-model endpoints are also available, without agent tools.
+profile. Web search uses the same DeepSeek API key. Speech recognition and
+synthesis can both run on the device.
 
 See the [architecture](docs/architecture.md) for the implementation boundaries.
 
@@ -136,13 +135,16 @@ selection, language practice, performance tuning, timings and Linux autostart.
 | Setting | Purpose |
 | --- | --- |
 | `ASSISTANT_NAME`, `ASSISTANT_ALIASES` | Name and optional comma-separated spellings |
-| `STT_LANGUAGE=auto` | Detect Russian/English per utterance; `ru` or `en` forces one |
+| `STT_LANGUAGE=auto` | Detect Russian or English, with a preference for the active conversation language when uncertain. `ru` or `en` forces one. |
 | `WHISPER_MODEL=small` | Local recognition model; run `setup --only stt` after changing it |
+| `WHISPER_BACKEND=faster_whisper` | Set `whisper_cpp` to use an installed `whisper-server` with local GGML weights |
 | `TTS_PROVIDER=piper` | Local bilingual TTS; `elevenlabs` enables paid cloud speech |
 | `PIPER_VOICE`, `PIPER_ENGLISH_VOICE` | Local RU/EN voices; run `setup --only tts` after changing them |
+| `PIPER_ENGLISH_SPEED=1.0` | English Piper speaking speed. Use `0.8` for slower speech |
 | `FOLLOW_UP_WITHOUT_NAME=true` | Continue the conversation without repeating the name |
-| `BARGE_IN_ENABLED=true`, `BARGE_IN_MODE=name` | Interrupt replies by addressing the configured name; use `speech` with headphones |
-| `BARGE_IN_CHECK_INTERVAL_MS=1200` | Name-check cadence; local recognition adds processing time |
+| `BARGE_IN_ENABLED=true`, `BARGE_IN_MODE=name` | Interrupt by name or use a short stop command. Use `speech` with headphones |
+| `BARGE_IN_ECHO_FILTER=true` | Suppress audio from the assistant's own voice before name recognition in `name` mode |
+| `BARGE_IN_CHECK_INTERVAL_MS=1200` | Interval between repeated voice checks |
 | `LOG_TRANSCRIPTS=false` | Keep timings without logging recognized phrases |
 | `LLM_MAX_TOKENS=384` | Reply output limit; for OpenClaw, rerun `openclaw-setup` and restart the gateway after changing it |
 | `MUSIC_PAUSE_DURING_SPEECH=true` | Enable the music policy during spoken replies; `false` disables it |
@@ -152,8 +154,15 @@ selection, language practice, performance tuning, timings and Linux autostart.
 | `MUSIC_FOLLOW_UP=commands` | During music, accept only short controls without a name; conversation requires the name |
 
 ElevenLabs requires your API key and voice ID. Use `clawsona elevenlabs-voices`
-to list voices, and `clawsona voice-test` to hear your selection. Local Piper
-fallback is optional. API usage is billed by the provider.
+to list voices, and `clawsona voice-test` to hear your selection. With Piper
+fallback enabled, ClawSona waits up to `ELEVENLABS_START_TIMEOUT_S=4` seconds for
+the first audio. If ElevenLabs fails before playback, ClawSona uses Piper and
+tries ElevenLabs again after 60 seconds. API usage is billed by the provider.
+
+On Apple Silicon, install `whisper-cpp` with Homebrew and set
+`WHISPER_BACKEND=whisper_cpp` to try GPU-accelerated recognition with Whisper
+Turbo. Run `clawsona setup --only stt` once to download the local weights.
+ClawSona starts and stops the recognizer when the voice session runs.
 
 Yandex Music is experimental and disabled by default. It uses an unofficial
 client, an additional `music` extra, the local mpv player and a personal account/subscription.
@@ -165,7 +174,8 @@ Explicit short controls, including “Давай следующий трек”,
 name/follow-up validation, without a model request. During audible music,
 `MUSIC_FOLLOW_UP=commands` accepts these controls even after the conversation timeout but
 requires the configured name for other speech. Paused, muted and stopped music
-allow normal follow-ups again. `name` requires the name for everything during
+allow normal follow-ups again if a conversation was already active. Playback
+controls do not open or renew a conversation window. `name` requires the name for everything during
 music; `all` allows unrestricted follow-ups. Lyrics resembling an exact command
 can still trigger it in `commands` mode. Free-form requests use OpenClaw. Tracks advance
 automatically on natural completion. Manual stop and playback errors do not
@@ -173,16 +183,70 @@ advance the queue. Speech ducking preserves manual pause/stop and restores the
 latest user-selected volume after the reply. See the [music guide](docs/README.ru.md#яндекс-музыка-экспериментальная).
 Legacy Deepgram/edge-tts support is available in the `cloud-speech` extra.
 
+### Optional modules
+
+List the modules you want in `.env`:
+
+```dotenv
+CLAWSONA_MODULES=search,files,display
+```
+
+Available modules are `files`, `display`, `music`, and `search`.
+OpenClaw handles files, music, and search. An empty
+`CLAWSONA_MODULES=` leaves the voice conversation active with all optional
+modules off. An explicit list takes precedence over `MUSIC_ENABLED` and
+`DISPLAY_ENABLED`. When the list is absent, ClawSona enables search and reads those
+two switches. Add `files` to the list to give OpenClaw access to local files.
+
+Restart ClawSona after changing the list. If you run the OpenClaw gateway
+separately, restart it as well. Use `clawsona doctor --no-audio` to see the
+active modules.
+
+### Local files
+
+Ask for the file task in your own words. OpenClaw selects the action from the request and conversation context.
+
+- “List the files in Downloads” and “Find the file report” show directory entries and matching paths.
+- “Open the file ~/Downloads/report.pdf” uses your system's viewer. “Read the file ~/Documents/notes.md” shows a preview of UTF-8 text.
+- “Create a file ~/Documents/notes.txt with text First line.” writes a new UTF-8 file. Use “Create an empty file notes.md” for a blank file.
+- “Create a document on the desktop” creates a blank `.txt` file with a new name.
+- “Summarize the file ~/Documents/notes.md” and “Summarize our conversation and open it” send the source text to a separate OpenClaw agent with tools disabled. Conversation notes cover the current session since its start or last reset.
+
+Use an absolute path or a path starting with `~/` to access any location your user can open. On macOS, searching by name uses Spotlight when available. Set `FILE_EXPORT_DIR` to change the default save folder from `~/Documents/ClawSona`. The display shows the file result when the display module is on.
+
+### Local display
+
+Start voice mode with `uv run clawsona --display`. If you use Yandex Music,
+run `uv run --extra music clawsona --display`. Open the address printed at
+startup on the same device. The default is [127.0.0.1:18893](http://127.0.0.1:18893/).
+If that port or the configured `CLAWSONA_DISPLAY_PORT` is busy, ClawSona
+selects a free port and prints its address.
+
+The screen shows the device clock, voice state, and the current track. Use the
+screen to mute the microphone, pause or skip a track, or enter fullscreen mode.
+The RU / EN switch changes the interface language. The speech configuration
+continues to control the languages that ClawSona recognizes and speaks.
+
+Add `display` to `CLAWSONA_MODULES` to enable the screen on every voice launch.
+If you leave the list unset, `DISPLAY_ENABLED=true` has the same effect.
+Set `DISPLAY_SHOW_CAPTIONS=false` to hide both sides of the conversation on
+the screen. Captions show only the active turn and the display stores no
+transcripts. The browser connects to the local assistant. Track artwork can
+come from Yandex Music.
+
 ## Data and current limitations
 
 - The microphone and default speech processing are local. Recognized requests
   are sent to the configured model; with ElevenLabs, reply text is sent there too.
 - During playback, the microphone monitors for interruptions by the configured
   name. The answer stops after recognition confirms the address, then the rest
-  of the question is recorded. Saying only the name or “Mira, stop” opens a
-  listening window without an acknowledgment. Name checks and a reply-text echo
-  guard reduce self-triggers; acoustic echo cancellation is not implemented.
-  Nearby speech, loud playback and recognition errors can still interfere.
+  of the question is recorded. Saying only the name, “stop”, or “cancel” opens a
+  listening window without an acknowledgment. In name mode, the microphone
+  filter subtracts audio that matches the assistant's playback. Install
+  SpeexDSP for adaptive echo cancellation (`brew install speexdsp` on macOS
+  or `sudo apt install libspeexdsp1` on Debian/Ubuntu). ClawSona detects the
+  library at startup. Loud speakers, room reflections, and other voices can
+  still interfere.
   `BARGE_IN_MODE=speech` interrupts on VAD without waiting for recognition and
   requires headphones. `BARGE_IN_ENABLED=false` closes the mic during playback.
 - With `FOLLOW_UP_WITHOUT_NAME=true`, nearby speech may be treated as a follow-up
@@ -191,8 +255,10 @@ Legacy Deepgram/edge-tts support is available in the `cloud-speech` extra.
   text and model input. Audio is not saved during normal conversation.
 - OpenClaw stores session history in its own profile. Disabling transcript logs
   does not remove that history. Clear or manage it separately in OpenClaw.
-- The generated profile exposes weather/search and optional music tools. Shell,
-  arbitrary file access, outgoing messages and scheduled tasks are not enabled.
+- The `files` module lets OpenClaw request local file operations. Text that the
+  agent reads or summarizes goes to the configured model. New files use a new
+  name or a path you choose. ClawSona keeps existing files intact.
+- The generated profile disables shell commands, outgoing messages, and scheduled tasks.
 - Model weights are downloaded separately and have their own terms. Read
   [third-party notices](docs/THIRD_PARTY_NOTICES.md) before redistributing them.
 

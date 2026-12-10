@@ -55,3 +55,31 @@ async def test_gateway_errors_are_not_spoken_as_success():
                 p async for p in client.chat_stream([{"role": "user", "content": "hi"}])
             ]
         assert "secret" not in str(exc.value)
+
+
+async def test_notes_use_a_separate_agent_and_fresh_session():
+    received = []
+
+    async def handler(request):
+        received.append(await request.json())
+        return web.json_response({"choices": [{"message": {"content": "Готово."}}]})
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", handler)
+    async with TestServer(app) as server:
+        client = OpenClawClient(
+            str(server.make_url("/v1")), "token", notes_agent="clawsona-notes"
+        )
+        messages = [{"role": "user", "content": "Проверка"}]
+        for notes in (False, True, True, False):
+            assert [
+                text async for text in client.chat_stream(messages, notes=notes)
+            ] == ["Готово."]
+    assert [request["model"] for request in received] == [
+        "openclaw/clawsona",
+        "openclaw/clawsona-notes",
+        "openclaw/clawsona-notes",
+        "openclaw/clawsona",
+    ]
+    assert received[0]["user"] == received[3]["user"]
+    assert len({request["user"] for request in received}) == 3

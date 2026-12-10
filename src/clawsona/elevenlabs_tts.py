@@ -16,12 +16,14 @@ from pathlib import Path
 import aiohttp
 import sounddevice as sd
 
+from clawsona.echo_filter import finish_playback, note_playback
 from clawsona.timing import log_timing, mark_first_audio, stage_timer
 
 logger = logging.getLogger(__name__)
 API_URL = "https://api.elevenlabs.io"
 SAMPLE_RATE = 24000
 KEEP_ALIVE_INTERVAL_S = 10
+FALLBACK_COOLDOWN_S = 60
 
 
 class ElevenLabsError(RuntimeError):
@@ -113,6 +115,7 @@ class ElevenLabsTTS:
         fallback_factory=None,
         *,
         base_url=API_URL,
+        start_timeout_s=4,
     ):
         if not api_key:
             raise ValueError("Для TTS_PROVIDER=elevenlabs задайте ELEVENLABS_API_KEY")
@@ -125,9 +128,11 @@ class ElevenLabsTTS:
         self._model = model
         self._device = device
         self._timeout_s = timeout_s
+        self._start_timeout_s = min(start_timeout_s, timeout_s)
         self._base_url = base_url.rstrip("/")
         self._fallback_factory = fallback_factory
         self._fallback = None
+        self._retry_after = 0.0
         self._stopped = threading.Event()
         self._output_lock = threading.Lock()
         self._output = None
@@ -156,7 +161,10 @@ class ElevenLabsTTS:
     @asynccontextmanager
     async def prepare_reply(self):
         """Overlap connection setup with model work; never send text speculatively."""
-        preparation = asyncio.create_task(self._connect())
+        if time.monotonic() < self._retry_after:
+            yield
+            return
+        preparation = asyncio.create_task(self._prepare_connection())
         self._preparation = preparation
         try:
             yield
@@ -168,6 +176,14 @@ class ElevenLabsTTS:
             (result,) = await asyncio.gather(preparation, return_exceptions=True)
             if isinstance(result, _Connection):
                 await result.close()
+
+    async def _prepare_connection(self):
+        timeout = self._start_timeout_s if self._fallback_factory is not None else None
+        try:
+            async with asyncio.timeout(timeout):
+                return await self._connect()
+        except TimeoutError:
+            raise ElevenLabsError("ElevenLabs: медленное подключение") from None
 
     async def _pcm(self, text):
         started = time.perf_counter()
@@ -286,6 +302,10 @@ class ElevenLabsTTS:
         if not self._stopped.is_set():
             output.start()
 
+    def _write(self, pcm):
+        note_playback(pcm, SAMPLE_RATE)
+        self._output.write(pcm)
+
     def _close(self, completed):
         with self._output_lock:
             output = self._output
@@ -299,6 +319,7 @@ class ElevenLabsTTS:
                 try:
                     output.close()
                 finally:
+                    finish_playback()
                     with self._output_lock:
                         self._output = None
 
@@ -314,13 +335,28 @@ class ElevenLabsTTS:
             samples = 0
             write_s = 0.0
             try:
+                if time.monotonic() < self._retry_after:
+                    await self._speak_locally(text)
+                    return
                 try:
                     with stage_timer(
                         "elevenlabs", voice=self._voice_id, model=self._model
                     ) as metrics:
                         try:
                             async with aclosing(self._pcm(text)) as chunks:
-                                async for chunk in chunks:
+                                timeout = (
+                                    self._start_timeout_s
+                                    if self._fallback_factory is not None
+                                    else None
+                                )
+                                try:
+                                    async with asyncio.timeout(timeout):
+                                        chunk = await anext(chunks, None)
+                                except TimeoutError:
+                                    raise ElevenLabsError(
+                                        "ElevenLabs: задержка первого аудио"
+                                    ) from None
+                                while chunk is not None:
                                     if self._output is None:
                                         before = time.perf_counter()
                                         await self._device_call(self._open)
@@ -340,11 +376,10 @@ class ElevenLabsTTS:
                                             audible = True
                                         part = chunk[offset : offset + 4800]
                                         before = time.perf_counter()
-                                        await self._device_call(
-                                            self._output.write, part
-                                        )
+                                        await self._device_call(self._write, part)
                                         write_s += time.perf_counter() - before
                                         samples += len(part) // 2
+                                    chunk = await anext(chunks, None)
                             completed = True
                         finally:
                             before = time.perf_counter()
@@ -361,12 +396,20 @@ class ElevenLabsTTS:
                         or self._stopped.is_set()
                     ):
                         raise
-                    logger.warning("%s. Резервная локальная озвучка Piper.", exc)
-                    if self._fallback is None:
-                        self._fallback = await asyncio.to_thread(self._fallback_factory)
-                    await self._fallback.speak(text)
+                    self._retry_after = time.monotonic() + FALLBACK_COOLDOWN_S
+                    logger.warning(
+                        "%s. На %d с переключаю озвучку на Piper.",
+                        exc,
+                        FALLBACK_COOLDOWN_S,
+                    )
+                    await self._speak_locally(text)
             finally:
                 self._task = self._loop = None
+
+    async def _speak_locally(self, text):
+        if self._fallback is None:
+            self._fallback = await asyncio.to_thread(self._fallback_factory)
+        await self._fallback.speak(text)
 
     def stop(self):
         self._stopped.set()

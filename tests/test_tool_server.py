@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
@@ -5,7 +6,172 @@ import pytest
 from aiohttp.test_utils import TestServer
 
 from clawsona.config import Settings
+from clawsona.display import DisplayState
+from clawsona.file_actions import FileActions
 from clawsona.tool_server import create_tool_app, serve_tools
+
+
+async def test_selected_tools_block_disabled_routes(mocker):
+    config = Settings(
+        _env_file=None,
+        clawsona_modules=("search",),
+        music_enabled=True,
+        clawsona_tools_token="test",
+    )
+    search = mocker.patch(
+        "clawsona.tool_server.web_search", new=AsyncMock(return_value={"results": []})
+    )
+    player = mocker.patch("clawsona.tool_server.YandexMusicPlayer")
+    async with (
+        TestServer(create_tool_app(config)) as server,
+        aiohttp.ClientSession() as session,
+    ):
+        for route in ("/music", "/weather", "/files"):
+            async with session.post(
+                server.make_url(route),
+                headers={"Authorization": "Bearer test"},
+                json={},
+            ) as response:
+                assert response.status == 404
+        async with session.post(
+            server.make_url("/search"),
+            headers={"Authorization": "Bearer test"},
+            json={
+                "query": "погода в Крымске",
+                "day_offset": 0,
+                "time_zone": "Europe/Moscow",
+            },
+        ) as response:
+            assert await response.json() == {"results": []}
+    search.assert_awaited_once_with(
+        "погода в Крымске",
+        config.deepseek_api_key,
+        day_offset=0,
+        time_zone="Europe/Moscow",
+    )
+    player.assert_not_called()
+
+
+async def test_no_tool_server_is_started_when_all_its_modules_are_off(mocker):
+    runner = mocker.patch("clawsona.tool_server.web.AppRunner")
+    config = Settings(_env_file=None, clawsona_modules=("display",))
+    async with serve_tools(config) as player:
+        assert player is None
+    runner.assert_not_called()
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_timed_out_file_summary_stops_before_save(
+    tmp_path, unused_tcp_port, monkeypatch, disconnect
+):
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def summarize(messages):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+        yield "# Notes"
+
+    files = FileActions(tmp_path, summarize)
+    files.record_message({"role": "user", "content": "Notes from a meeting."})
+    config = Settings(
+        _env_file=None,
+        clawsona_modules=("files",),
+        clawsona_tools_token="test",
+        clawsona_tools_port=unused_tcp_port,
+    )
+    path = tmp_path / "notes.md"
+    if not disconnect:
+        monkeypatch.setattr("clawsona.tool_server.FILE_TOOL_TIMEOUT_S", 0.1)
+    async with serve_tools(config, files=files), aiohttp.ClientSession() as session:
+        request = asyncio.create_task(
+            session.post(
+                f"http://127.0.0.1:{config.clawsona_tools_port}/files",
+                headers={"Authorization": "Bearer test"},
+                json={"action": "notes", "destination": str(path), "english": True},
+            )
+        )
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            if disconnect:
+                request.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+            else:
+                async with await request as response:
+                    assert response.status == 504
+                    assert (await response.json())["status"] == "error"
+            await asyncio.wait_for(cancelled.wait(), 2)
+            assert not path.exists()
+        finally:
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+
+
+async def test_files_tool_executes_actions_and_updates_display(
+    tmp_path, monkeypatch, caplog
+):
+    caplog.set_level("INFO", logger="clawsona.timing")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    desktop = tmp_path / "Desktop"
+    desktop.mkdir()
+    config = Settings(
+        _env_file=None,
+        clawsona_modules=("files", "display"),
+        clawsona_tools_token="test",
+    )
+    display = DisplayState(config)
+    async with (
+        TestServer(create_tool_app(config, show_file=display.show_file)) as server,
+        aiohttp.ClientSession() as session,
+    ):
+
+        async def call(**data):
+            async with session.post(
+                server.make_url("/files"),
+                json=data,
+                headers={
+                    "Authorization": "Bearer test",
+                    "X-ClawSona-Tool-Call": "demo-tool",
+                    "X-ClawSona-Gateway-Run": "demo-run",
+                },
+            ) as response:
+                return response.status, await response.json()
+
+        status, created = await call(
+            action="create",
+            destination="~/Desktop",
+            target="lesson.txt",
+            content="Bonjour!",
+        )
+        path = desktop / "lesson.txt"
+        assert status == 200 and created["path"] == str(path.resolve())
+        assert created["status"] == "ok"
+        assert path.read_text(encoding="utf-8") == "Bonjour!"
+        assert display.snapshot()["file"]["title"] == path.name
+
+        status, listing = await call(action="list", target="desktop")
+        assert status == 200 and listing["text"] == path.name
+        status, read = await call(action="read", target=str(path))
+        assert status == 200 and read["text"] == "Bonjour!"
+        status, conflict = await call(
+            action="create", target=str(path), content="Changed"
+        )
+        assert status == 400 and "уже есть" in conflict["error"]
+        assert conflict["status"] == "error"
+        timings = [
+            record.timing for record in caplog.records if hasattr(record, "timing")
+        ]
+        for stage in ("file_action", "tool"):
+            failure = next(t for t in reversed(timings) if t["stage"] == stage)
+            assert failure["status"] == "error"
+            assert failure["tool_call"] == "demo-tool"
+            assert failure["gateway_run"] == "demo-run"
+        assert path.read_text(encoding="utf-8") == "Bonjour!"
+        status, _ = await call(action="delete", target=str(path))
+        assert status == 400 and path.is_file()
 
 
 @pytest.mark.asyncio

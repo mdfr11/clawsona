@@ -203,6 +203,38 @@ async def test_error_after_sound_does_not_repeat_answer(monkeypatch):
     assert output.aborted and output.closed and not output.drained
 
 
+async def test_slow_first_pcm_falls_back_and_skips_cloud_during_cooldown():
+    fallback = Mock(speak=AsyncMock())
+    requests = []
+
+    async def handler(request):
+        socket, frames = await handshake(request)
+        requests.append(frames)
+        # A connection may succeed while the provider never sends audio.
+        await socket.receive()
+        return socket
+
+    async with server(handler) as url:
+        tts = ElevenLabsTTS(
+            "key",
+            "voice",
+            base_url=url,
+            timeout_s=5,
+            start_timeout_s=0.1,
+            fallback_factory=lambda: fallback,
+        )
+        async with asyncio.timeout(2):
+            async with tts.prepare_reply():
+                await tts.speak("First reply")
+            async with tts.prepare_reply():
+                await tts.speak("Second reply")
+    assert len(requests) == 1
+    assert [call.args for call in fallback.speak.await_args_list] == [
+        ("First reply",),
+        ("Second reply",),
+    ]
+
+
 async def test_stop_during_network_wait_closes_socket_without_fallback():
     ready, closed = asyncio.Event(), asyncio.Event()
     fallback = Mock(speak=AsyncMock())

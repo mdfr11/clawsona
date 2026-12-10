@@ -4,16 +4,38 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 from itertools import islice
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from clawsona.music_playback import MpvPlayback, PlaybackError
 from clawsona.timing import stage_timer
 
 logger = logging.getLogger(__name__)
+MUSIC_ART_HOSTS = ("avatars.mds.yandex.net", "avatars.yandex.net")
 
 
 class MusicControlError(ValueError):
     """A public, credential-free explanation for a rejected playback action."""
+
+
+def _cover_url(uri):
+    if not isinstance(uri, str) or not uri:
+        return None
+    address = uri.removeprefix("//")
+    if not address.startswith("https://"):
+        address = f"https://{address}"
+    address = address.replace("%%", "400x400")
+    try:
+        parsed = urlsplit(address)
+    except ValueError:
+        return None
+    if (
+        parsed.netloc not in MUSIC_ART_HOSTS
+        or not parsed.path.startswith("/get-music-content/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    return address
 
 
 class YandexMusicPlayer:
@@ -58,6 +80,21 @@ class YandexMusicPlayer:
             and not (self._speech_depth and self._speech_mode == "pause")
             and self._effective_volume > 0
         )
+
+    @property
+    def display_track(self):
+        """Current metadata and manual pause state without a provider or IPC call."""
+        if self._track is None or not self._playback.running:
+            return None
+        return {
+            "title": self._track.get("title", ""),
+            "artist": self._track.get("artist", ""),
+            "cover_url": self._track.get("cover_url"),
+            "paused": self._paused,
+            "paused_for_speech": bool(
+                self._speech_depth and self._speech_mode == "pause"
+            ),
+        }
 
     def _authenticated_client(self):
         from clawsona.yandex_auth import saved_token
@@ -110,6 +147,8 @@ class YandexMusicPlayer:
                 "artist": ", ".join(a.name for a in track.artists),
                 "id": str(track.id),
             }
+            if cover := _cover_url(getattr(track, "cover_uri", None)):
+                metadata["cover_url"] = cover
             return index, metadata, url
         raise MusicControlError("Доступных треков дальше нет. Включите другую музыку.")
 
@@ -186,8 +225,7 @@ class YandexMusicPlayer:
 
     def _ensure_auto_next(self):
         if (
-            self._auto_next
-            and self._track is not None
+            self._track is not None
             and not self._closing
             and (self._auto_task is None or self._auto_task.done())
         ):
@@ -225,6 +263,9 @@ class YandexMusicPlayer:
                     or self._track is None
                     or entry_id != self._playback.entry_id
                 ):
+                    continue
+                if not self._auto_next:
+                    self._track = None
                     continue
                 queue, start = self._queue, self._queue_index + 1
             try:
@@ -376,7 +417,13 @@ class YandexMusicPlayer:
                 )
                 if playing
                 else "stopped",
-                "track": self._track if playing else None,
+                "track": {
+                    key: value
+                    for key, value in self._track.items()
+                    if key != "cover_url"
+                }
+                if playing
+                else None,
                 "volume": self._volume,
                 "paused_for_speech": bool(
                     playing and self._speech_depth and self._speech_mode == "pause"

@@ -1,5 +1,6 @@
 import asyncio
 import json
+from datetime import datetime
 from unittest.mock import AsyncMock
 
 import pytest
@@ -7,7 +8,9 @@ from dotenv import dotenv_values
 
 from clawsona.config import Settings
 from clawsona.openclaw_setup import (
+    _sync_tool_modules,
     archive_default_workspace_templates,
+    child_env,
     prepare_openclaw,
 )
 from clawsona.prompts import AGENT_SYSTEM_PROMPT, build_system_prompt
@@ -19,10 +22,117 @@ def test_model_identity_is_configured_in_all_modes(name, agent):
     prompt = build_system_prompt(name, agent=agent)
     assert json.dumps(name, ensure_ascii=False) in prompt
     assert "только по твоему имени" in prompt
-    assert ("clawsona_weather" in prompt) is agent
+    assert ("clawsona_search" in prompt) is agent
     # The stored workspace instructions are name-neutral. A changed config
     # takes effect in the next request without an old SOUL overriding it.
     assert "Твоё имя:" not in AGENT_SYSTEM_PROMPT
+
+
+def test_agent_prompt_mentions_only_selected_tools():
+    before = datetime.now().astimezone().isoformat(timespec="minutes")
+    prompt = build_system_prompt("Мира", agent=True, tool_modules=("search",))
+    after = datetime.now().astimezone().isoformat(timespec="minutes")
+    assert "clawsona_search" in prompt
+    assert "clawsona_music" not in prompt
+    assert "clawsona_weather" not in prompt
+    assert before in prompt or after in prompt
+    assert "Текущая дата" not in build_system_prompt(
+        "Мира", agent=True, tool_modules=()
+    )
+
+
+def test_module_sync_keeps_other_tools_and_explicit_denials(tmp_path, monkeypatch):
+    monkeypatch.setattr("clawsona.openclaw_setup.profile_dir", lambda config: tmp_path)
+    target = tmp_path / "openclaw.json"
+    previous = {
+        "agents": {"list": [{"id": "clawsona"}]},
+        "plugins": {"entries": {"clawsona-tools": {"enabled": True}}},
+        "tools": {
+            "allow": [
+                "session_status",
+                "clawsona_music",
+                "clawsona_weather",
+                "custom_tool",
+            ],
+            "deny": ["exec", "clawsona_weather"],
+        },
+    }
+    target.write_text(json.dumps(previous))
+    config = Settings(_env_file=None, clawsona_modules=("search",))
+    assert child_env(config)["CLAWSONA_OPENCLAW_MODULES"] == "search"
+    _sync_tool_modules(config)
+    updated = json.loads(target.read_text())
+    assert updated["tools"] == {
+        "allow": ["session_status", "custom_tool", "clawsona_search"],
+        "deny": ["exec", "clawsona_weather"],
+    }
+    assert updated["agents"] == previous["agents"]
+    assert updated["plugins"] == previous["plugins"]
+
+
+def test_module_sync_adds_a_separate_agent_without_tools(tmp_path, monkeypatch):
+    monkeypatch.setattr("clawsona.openclaw_setup.profile_dir", lambda config: tmp_path)
+    target = tmp_path / "openclaw.json"
+    main_agent = {"id": "clawsona", "skills": []}
+    target.write_text(
+        json.dumps(
+            {
+                "agents": {"list": [main_agent]},
+                "plugins": {"entries": {"clawsona-tools": {"enabled": True}}},
+                "tools": {"allow": ["session_status"]},
+            }
+        )
+    )
+    config = Settings(_env_file=None, clawsona_modules=("files",))
+    _sync_tool_modules(config)
+    _sync_tool_modules(config)
+    main, notes = json.loads(target.read_text())["agents"]["list"]
+    assert main == main_agent
+    assert notes["id"] == config.openclaw_notes_agent
+    assert notes["tools"] == {"deny": ["*"]}
+    assert notes["skills"] == []
+
+
+def test_module_sync_updates_old_workspace_instructions_without_config_changes(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr("clawsona.openclaw_setup.profile_dir", lambda config: tmp_path)
+    target = tmp_path / "openclaw.json"
+    profile = json.dumps(
+        {
+            "agents": {"list": [{"id": "clawsona"}]},
+            "plugins": {"entries": {"clawsona-tools": {"enabled": True}}},
+            "tools": {"allow": ["session_status", "clawsona_search"]},
+        }
+    )
+    target.write_text(profile)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    soul, agents = workspace / "SOUL.md", workspace / "AGENTS.md"
+    soul.write_text(
+        "Обращайся ко мне на ты.\n"
+        "Ты работаешь через OpenClaw. Для актуальной погоды используй clawsona_weather,\n"
+        "для поиска в интернете clawsona_search. Музыкой управляй по запросу.\n"
+    )
+    agents.write_text(
+        "Следуй SOUL.md. Для погоды, поиска и музыки используй только доступные инструменты. "
+        "Не заявляй об успехе при ошибке инструмента.\n"
+        "Предпочитаю короткие ответы.\n"
+    )
+    config = Settings(_env_file=None, clawsona_modules=("search",))
+    _sync_tool_modules(config)
+    _sync_tool_modules(config)
+    assert target.read_text() == profile
+    assert soul.read_text() == (
+        "Обращайся ко мне на ты.\n"
+        "Ты работаешь через OpenClaw. Для актуальных сведений используй доступный веб-поиск.\n"
+        "Музыкой управляй по запросу.\n"
+    )
+    assert agents.read_text() == (
+        "Следуй SOUL.md. Используй доступные инструменты по назначению. "
+        "Сообщай об успехе только после подтверждения инструмента.\n"
+        "Предпочитаю короткие ответы.\n"
+    )
 
 
 @pytest.mark.asyncio

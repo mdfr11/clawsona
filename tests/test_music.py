@@ -389,6 +389,32 @@ async def test_natural_end_advances_queue_and_preserves_speech_policy(
         await player.close()
 
 
+async def test_display_releases_finished_track_when_auto_next_is_off(mocker):
+    player, playback, events, _, choose = automatic_player(mocker)
+    player._auto_next = False
+    listened = asyncio.Event()
+    reads = 0
+
+    async def next_event():
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            listened.set()
+        return await events.get()
+
+    playback.next_end = next_event
+    try:
+        assert player.display_track is not None
+        player._ensure_auto_next()
+        events.put_nowait((1, "eof"))
+        await asyncio.wait_for(listened.wait(), 2)
+        assert player.display_track is None
+        choose.assert_not_called()
+        playback.load.assert_not_awaited()
+    finally:
+        await player.close()
+
+
 @pytest.mark.asyncio
 async def test_stop_during_auto_lookup_cannot_restart_music(mocker):
     player, playback, events, ready, choose = automatic_player(mocker)

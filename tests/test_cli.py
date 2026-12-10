@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import sys
+import uuid
 
 import pytest
 from aiohttp import web
@@ -13,11 +14,8 @@ async def test_text_cli_with_actual_http_server_and_no_speech_keys(tmp_path):
 
     async def handler(request):
         received.append(await request.json())
-        event = json.dumps(
-            {"choices": [{"delta": {"content": "Начнём с простого примера."}}]}
-        )
-        return web.Response(
-            text=f"data: {event}\n\ndata: [DONE]\n\n", content_type="text/event-stream"
+        return web.json_response(
+            {"choices": [{"message": {"content": "Начнём с простого примера."}}]}
         )
 
     app = web.Application()
@@ -29,10 +27,11 @@ async def test_text_cli_with_actual_http_server_and_no_speech_keys(tmp_path):
     port = site._server.sockets[0].getsockname()[1]
     env = {
         **os.environ,
-        "LLM_PROVIDER": "custom",
-        "LLM_MODEL": "fixture-model",
-        "LLM_BASE_URL": f"http://127.0.0.1:{port}/v1",
-        "LLM_API_KEY": "",
+        "OPENCLAW_URL": f"http://127.0.0.1:{port}/v1",
+        "OPENCLAW_GATEWAY_TOKEN": "fixture",
+        "OPENCLAW_AGENT": "clawsona",
+        "OPENCLAW_PROFILE": f"pytest-{uuid.uuid4().hex}",
+        "CLAWSONA_MODULES": "",
         "DEEPSEEK_API_KEY": "",
         "DEEPGRAM_API_KEY": "",
         "LOG_FILE": str(tmp_path / "logs/clawsona.log"),
@@ -58,6 +57,8 @@ async def test_text_cli_with_actual_http_server_and_no_speech_keys(tmp_path):
                 await process.wait()
         assert process.returncode == 0, stderr.decode()
         assert "Начнём с простого примера." in stdout.decode()
+        assert received[0]["model"] == "openclaw/clawsona"
+        assert received[0]["stream"] is False
         assert received[0]["messages"][0]["role"] == "system"
         assert received[0]["messages"][-1]["content"] == "Объясни дроби"
         events = [
@@ -71,7 +72,7 @@ async def test_text_cli_with_actual_http_server_and_no_speech_keys(tmp_path):
             "tts_total",
             "turn_total",
         }
-        assert len({e["turn"] for e in events}) == 1
+        assert len({e["turn"] for e in events if e["turn"] != "-"}) == 1
         assert "Объясни дроби" not in json.dumps(events, ensure_ascii=False)
     finally:
         await runner.cleanup()

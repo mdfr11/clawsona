@@ -180,14 +180,14 @@
               Learn Spanish
             </button>
             <button
-              id="tab-weather"
+              id="tab-search"
               class="scenario"
               role="tab"
               aria-selected="false"
               aria-controls="dialogue"
               tabindex="-1"
-              data-scenario="weather"
-              data-i18n="tab_weather"
+              data-scenario="search"
+              data-i18n="tab_search"
             >
               Ask the world
             </button>
@@ -424,8 +424,7 @@ uv run clawsona</code></pre>
             <summary data-i18n="faq_1_q">Does everything run offline?</summary>
             <p data-i18n="faq_1_a">
               Whisper and Piper run locally after downloading the models. The
-              default DeepSeek model, weather and search require internet.
-              Direct Ollama mode can use a local model, without OpenClaw tools.
+              default DeepSeek model and web search require internet.
             </p>
           </details>
           <details>
@@ -456,10 +455,8 @@ uv run clawsona</code></pre>
               What about music and other actions?
             </summary>
             <p data-i18n="faq_4_a">
-              Weather and search are available through bounded tools. Yandex
-              Music is experimental, disabled by default, and has not been
-              validated end to end. The generated profile does not enable shell
-              or arbitrary file access.
+              OpenClaw searches the web and works with files through ClawSona.
+              Yandex Music is experimental and disabled by default.
             </p>
           </details>
           <details>

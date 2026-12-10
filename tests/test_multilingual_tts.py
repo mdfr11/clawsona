@@ -35,14 +35,18 @@ async def test_mixed_sentence_uses_correct_voices_and_reuses_loaded_english(mock
     factory = mocker.patch(
         "clawsona.multilingual_tts.PiperTTS", side_effect=[russian, english]
     )
-    tts = MultilingualPiperTTS(Path("ru.onnx"), Path("en.onnx"), device=2)
+    tts = MultilingualPiperTTS(
+        Path("ru.onnx"), Path("en.onnx"), device=2, english_speed=0.8
+    )
     assert factory.call_count == 1
+    assert "speed" not in factory.call_args.kwargs
     await tts.speak("Привет! How are you? Хорошо.")
     assert [c.args[0] for c in russian.speak.await_args_list] == ["Привет!", "Хорошо."]
     english.speak.assert_awaited_once_with("How are you?")
     await tts.speak("Let's continue.")
     assert factory.call_count == 2
     assert factory.call_args.kwargs["device"] == 2
+    assert factory.call_args.kwargs["speed"] == 0.8
     assert speech_parts("42.", default="en") == [("en", "42.")]
 
 
@@ -77,8 +81,10 @@ async def test_mixed_wav_export_handles_different_voice_sample_rates(tmp_path, m
                 ).tobytes()
             )
 
-    ru = SimpleNamespace(_voice=Voice(16000, 5000))
-    en = SimpleNamespace(_voice=Voice(22050, -5000))
+    russian = Voice(16000, 5000)
+    english = Voice(22050, -5000)
+    ru = SimpleNamespace(_voice=russian, synthesize_wav=russian.synthesize_wav)
+    en = SimpleNamespace(_voice=english, synthesize_wav=english.synthesize_wav)
     mocker.patch("clawsona.multilingual_tts.PiperTTS", side_effect=[ru, en])
     speaker = mocker.patch("clawsona.local_speech.sd.OutputStream")
     tts = MultilingualPiperTTS(Path("ru.onnx"), Path("en.onnx"))

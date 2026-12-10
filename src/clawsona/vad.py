@@ -3,6 +3,7 @@ import numpy as np
 SAMPLE_RATE = 16000
 FRAME_MS = 32
 CHUNK_SIZE = SAMPLE_RATE * FRAME_MS // 1000
+SHORT_COMMAND_SPEECH_MS = 3 * FRAME_MS
 
 
 class VADDetector:

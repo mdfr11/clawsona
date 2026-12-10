@@ -8,12 +8,14 @@ from contextlib import AsyncExitStack, aclosing, nullcontext
 
 import numpy as np
 
+from clawsona.languages import requested_conversation_language, transcript_language
 from clawsona.music_commands import music_reply, parse_music_command
 from clawsona.prompts import VOICE_INPUT_INSTRUCTIONS, build_system_prompt
 from clawsona.timing import (
     log_dialogue,
     log_timing,
     mark_capture_complete,
+    observe_audio_start,
     stage_timer,
     trace_turn,
 )
@@ -43,7 +45,20 @@ class State(enum.Enum):
 
 
 class Orchestrator:
-    def __init__(self, config, audio, wakeword, vad, stt, chat, tts, *, music=None):
+    def __init__(
+        self,
+        config,
+        audio,
+        wakeword,
+        vad,
+        stt,
+        chat,
+        tts,
+        *,
+        music=None,
+        display=None,
+        files=None,
+    ):
         self._config = config
         self._audio = audio
         self._wakeword = wakeword
@@ -51,23 +66,105 @@ class Orchestrator:
         self._stt = stt
         self._chat = chat
         self._tts = tts
-        self._music = music
+        self._music = music if "music" in config.enabled_modules else None
+        self._display = display
+        self._files = files
         self._state = State.IDLE
         self._conversation_history: list[dict] = []
+        self._conversation_language = None
         self._pending_transcript = None
+        self._visible_reply = None
+        self._screen_stop_requested = False
         self._interrupted_reply = False
         self._interruption_context = False
         self._barge_listener = None
+        self._mic_enabled = asyncio.Event()
+        self._mic_enabled.set()
+        self._mic_capture = None
+        self._mic_generation = 0
 
     def _transition(self, new_state: State) -> None:
         logger.debug("State: %s → %s", self._state.value, new_state.value)
         self._state = new_state
 
+    def _show_phase(self, phase, caption=""):
+        if self._display is not None:
+            self._display.update(phase, caption)
+
+    def interrupt_reply(self) -> None:
+        reply = self._visible_reply
+        if reply is not None and not reply.done() and not reply.cancelling():
+            self._screen_stop_requested = True
+            self._show_phase("stopping")
+            reply.cancel()
+
+    async def set_microphone_muted(self, muted: bool) -> None:
+        if muted == (not self._mic_enabled.is_set()):
+            return
+        if self._display is not None:
+            self._display.muted = muted
+        if not muted:
+            self._mic_enabled.set()
+            return
+        self._mic_enabled.clear()
+        self._mic_generation += 1
+        self._pending_transcript = None
+        capture = self._mic_capture
+        if capture is not None and not capture.done():
+            capture.cancel()
+            await asyncio.gather(capture, return_exceptions=True)
+
+    async def _capture_from_microphone(self, capture, *args, **kwargs):
+        if self._display is None:
+            return await capture(*args, **kwargs)
+        if not self._mic_enabled.is_set():
+            return None
+        generation = self._mic_generation
+        self._mic_capture = task = asyncio.create_task(capture(*args, **kwargs))
+        try:
+            result = await task
+            return result if generation == self._mic_generation else None
+        except asyncio.CancelledError:
+            if (
+                generation == self._mic_generation
+                or asyncio.current_task().cancelling()
+            ):
+                raise
+            return None
+        finally:
+            self._mic_capture = None
+
+    def _music_requires_address(self) -> bool:
+        return bool(
+            self._music is not None
+            and self._music.is_audible
+            and self._config.music_follow_up != "all"
+        )
+
     def reset_conversation(self) -> None:
         self._conversation_history.clear()
+        if self._files is not None:
+            self._files.reset()
+        if self._display is not None:
+            self._display.clear_file()
+        self._conversation_language = None
         self._interruption_context = False
-        if self._config.llm_provider == "openclaw":
-            self._chat.reset_session()
+        self._chat.reset_session()
+
+    def _remember_conversation_language(self, transcript: str) -> None:
+        if self._config.stt_provider != "local" or self._config.stt_language != "auto":
+            return
+        if requested := requested_conversation_language(transcript):
+            self._conversation_language = requested
+        elif language := transcript_language(transcript):
+            confident = getattr(self._stt, "last_confident_language", None)
+            decoded = getattr(self._stt, "last_language", None)
+            # A coherent transcription can start the dialogue even when
+            # the language detector assigned a low probability to the audio.
+            if confident == language or (
+                self._conversation_language is None and decoded == language
+            ):
+                self._conversation_language = language
 
     @staticmethod
     def command(text: str) -> str | None:
@@ -85,8 +182,10 @@ class Orchestrator:
         continuous = self._config.activation == "continuous"
         try:
             while True:
+                await self._mic_enabled.wait()
                 active = continuous or loop.time() < active_until
                 self._transition(State.LISTENING if active else State.IDLE)
+                self._show_phase("ready" if active else "idle")
                 with trace_turn() as turn:
                     try:
                         active_until = await self._handle_turn(
@@ -94,7 +193,9 @@ class Orchestrator:
                         )
                     except Exception:
                         turn.result = "error"
+                        self._conversation_language = None
                         logger.exception("Ошибка реплики; возвращаюсь к ожиданию")
+                        self._show_phase("error")
                         try:
                             await self._speak(
                                 "Не получилось ответить. Попробуй ещё раз."
@@ -102,6 +203,7 @@ class Orchestrator:
                         except Exception:
                             logger.warning("Не удалось озвучить сообщение об ошибке")
                         active_until = 0.0
+                        self._show_phase("error")
                         await asyncio.sleep(self._config.error_retry_delay_s)
         finally:
             self._audio.stop()
@@ -116,12 +218,22 @@ class Orchestrator:
         if active and not continuous:
             timeout = max(0.001, active_until - loop.time())
         confirmed_interruption = self._pending_transcript is not None
+        if not active and not confirmed_interruption:
+            self._conversation_language = None
         if confirmed_interruption:
             transcript, self._pending_transcript = self._pending_transcript, None
             active = True  # The interruption has already passed activation.
         else:
-            transcript = await self._listen_and_transcribe(timeout_s=timeout)
+            generation = self._mic_generation
+            transcript = await self._capture_from_microphone(
+                self._listen_and_transcribe, timeout_s=timeout, active=active
+            )
+            if generation != self._mic_generation:
+                turn.result = "muted"
+                self._conversation_language = None
+                return 0.0
         if transcript is None:
+            self._conversation_language = None
             if active and not continuous:
                 logger.info(
                     "Пауза диалога превысила %g с; снова жду обращение по имени",
@@ -142,12 +254,7 @@ class Orchestrator:
                     reason=reason if isinstance(reason, str) else "empty_transcript",
                 )
             return active_until
-        music_restricted = bool(
-            self._music is not None
-            and self._music.is_audible
-            and self._config.music_follow_up != "all"
-            and not confirmed_interruption
-        )
+        music_restricted = self._music_requires_address() and not confirmed_interruption
         bare_control = (
             parse_music_command(transcript) if self._music is not None else None
         )
@@ -201,19 +308,21 @@ class Orchestrator:
             # or "next" into a music action when no track has been selected.
             control = None
         if control is not None:
+            self._show_phase("thinking", transcript)
             await self._control_music(control, transcript)
             turn.result = "music_control"
-            return (
-                loop.time() + self._config.conversation_timeout_s
-                if self._config.follow_up_without_name or self._interrupted_reply
-                else 0.0
-            )
+            if self._interrupted_reply:
+                return loop.time() + self._config.conversation_timeout_s
+            # A playback acknowledgment is not a conversational reply. In
+            # particular, pausing music must not invite TV/background speech
+            # into a freshly opened (and then endlessly renewed) chat window.
+            return active_until if self._config.follow_up_without_name else 0.0
         command = self.command(transcript)
-        if self._config.llm_provider == "openclaw" and transcript.lower().strip(
-            " .!?"
-        ) in {"стоп", "хватит"}:
+        if transcript.lower().strip(" .!?") in {"стоп", "хватит"}:
             command = None
         if command == "stop":
+            self._conversation_language = None
+            self._show_phase("thinking", transcript)
             await self._speak(
                 "See you." if re.search(r"[A-Za-z]", transcript) else "До встречи."
             )
@@ -224,6 +333,8 @@ class Orchestrator:
             await self._think_and_speak("Давай начнём новый разговор.")
             turn.result = "reset"
             return loop.time() + self._config.conversation_timeout_s
+        if not name_only:
+            self._remember_conversation_language(transcript)
         await self._think_and_speak(transcript)
         turn.result = "interrupted" if self._interrupted_reply else "reply"
         return (
@@ -234,13 +345,34 @@ class Orchestrator:
             else 0.0
         )
 
-    async def _speak(self, text, *, interruptible=True):
+    async def _speak(self, text, *, interruptible=True, on_start=None):
         async def speak():
             async with self._pause_music():
                 with stage_timer(
                     "tts_total", provider=self._config.tts_provider, chars=len(text)
                 ):
-                    await self._tts.speak(text)
+                    if self._display is None and on_start is None:
+                        await self._tts.speak(text)
+                        return
+                    loop = asyncio.get_running_loop()
+                    delivering = True
+
+                    def show_speaking():
+                        if delivering:
+                            self._show_phase("speaking", text)
+
+                    def on_audio():
+                        if on_start is not None:
+                            on_start()
+                        if self._display is not None:
+                            # Piper reports its first PCM from a worker thread.
+                            loop.call_soon_threadsafe(show_speaking)
+
+                    try:
+                        with observe_audio_start(on_audio):
+                            await self._tts.speak(text)
+                    finally:
+                        delivering = False
 
         if interruptible:
             await self._with_barge_in(speak, lambda: text)
@@ -248,7 +380,28 @@ class Orchestrator:
             await speak()
 
     async def _with_barge_in(self, deliver, reply_text, speaking=None):
-        if not self._config.barge_in_enabled or self._audio is None:
+        if self._display is None:
+            return await self._monitor_reply(deliver, reply_text, speaking)
+        reply = asyncio.create_task(self._monitor_reply(deliver, reply_text, speaking))
+        self._visible_reply = reply
+        try:
+            return await reply
+        except asyncio.CancelledError:
+            if not self._screen_stop_requested or asyncio.current_task().cancelling():
+                raise
+            self._interrupted_reply = self._interruption_context = True
+            logger.info("Ответ прерван с экрана; жду следующую реплику")
+            return True
+        finally:
+            self._visible_reply = None
+            self._screen_stop_requested = False
+
+    async def _monitor_reply(self, deliver, reply_text, speaking):
+        if (
+            not self._config.barge_in_enabled
+            or self._audio is None
+            or not self._mic_enabled.is_set()
+        ):
             await deliver()
             return False
         if self._barge_listener is None:
@@ -265,11 +418,23 @@ class Orchestrator:
                 await deliver()
                 return False
         interrupted = asyncio.Event()
+        playback_stopped_at = None
 
         async def listen():
             if speaking is not None:
                 await speaking.wait()
-            return await self._barge_listener.listen(interrupted.set, reply_text)
+            options = (
+                {"preferred_language": self._conversation_language}
+                if self._conversation_language
+                else {}
+            )
+            return await self._capture_from_microphone(
+                self._barge_listener.listen,
+                interrupted.set,
+                reply_text,
+                playback_stopped_at=lambda: playback_stopped_at,
+                **options,
+            )
 
         reply = asyncio.create_task(deliver())
         listener = asyncio.create_task(listen())
@@ -285,7 +450,9 @@ class Orchestrator:
                     with stage_timer("barge_in_stop"):
                         reply.cancel()
                         await asyncio.gather(reply, return_exceptions=True)
+                        playback_stopped_at = time.perf_counter()
                     self._transition(State.LISTENING)
+                    self._show_phase("listening")
                     try:
                         transcript = await listener
                     except Exception:
@@ -294,36 +461,20 @@ class Orchestrator:
                         )
                         transcript = ""
                 if transcript:
-                    from clawsona.barge_in import is_reply_echo
+                    from clawsona.barge_in import interruption_follow_up, is_reply_echo
                     from clawsona.wakeword import WakeWordDetector
 
                     wake = WakeWordDetector(
                         self._config.assistant_name, self._config.assistant_aliases
                     )
                     addressed = wake.extract(transcript)
-                    command = re.sub(
-                        r"[^\w\s]",
-                        "",
-                        (addressed if addressed is not None else transcript).casefold(),
-                    ).strip()
-                    # Saying only the name or asking for silence just opens the
-                    # listening window; it must not pause music or trigger an ack.
-                    silence = {
-                        "",
-                        "стоп",
-                        "хватит",
-                        "замолчи",
-                        "подожди",
-                        "помолчи",
-                        "stop",
-                        "wait",
-                        "be quiet",
-                        "quiet",
-                    }
-                    if command not in silence and (
+                    request = addressed if addressed is not None else transcript
+                    follow_up = interruption_follow_up(request)
+                    pending = transcript if follow_up == request else follow_up
+                    if follow_up and (
                         self._config.barge_in_mode == "speech"
                         or not is_reply_echo(
-                            transcript,
+                            follow_up,
                             reply_text(),
                             [
                                 self._config.assistant_name,
@@ -331,7 +482,7 @@ class Orchestrator:
                             ],
                         )
                     ):
-                        self._pending_transcript = transcript
+                        self._pending_transcript = pending
                     if self._config.log_transcripts:
                         log_dialogue("BARGE_IN_INPUT", text=transcript)
                 return True
@@ -390,7 +541,7 @@ class Orchestrator:
         return nullcontext()
 
     async def _listen_and_transcribe(
-        self, timeout_s: float | None = None
+        self, timeout_s: float | None = None, *, active: bool = False
     ) -> str | None:
         self._transition(State.LISTENING)
         self._vad.reset()
@@ -400,6 +551,7 @@ class Orchestrator:
         pre_roll = deque(maxlen=(pre_roll_ms + FRAME_MS - 1) // FRAME_MS)
         chunks = []
         speech_started = False
+        show_capture = False
         speech_started_at = None
         capture_started = time.perf_counter()
         vad_s = 0.0
@@ -438,6 +590,15 @@ class Orchestrator:
                         if event != "speech_start":
                             continue
                         speech_started = True
+                        # The recognizer checks the name after capture. Keep
+                        # unconfirmed background speech off the display.
+                        show_capture = (
+                            self._display is not None
+                            and active
+                            and not self._music_requires_address()
+                        )
+                        if show_capture:
+                            self._show_phase("listening")
                         speech_started_at = time.perf_counter()
                         chunks.extend(pre_roll)
                         recorded_samples = len(pre_roll) * CHUNK_SIZE
@@ -485,8 +646,19 @@ class Orchestrator:
         if not chunks:
             return None
         self._transition(State.TRANSCRIBING)
+        if show_capture:
+            self._show_phase("transcribing")
         with stage_timer("stt_total", provider=self._config.stt_provider):
-            text = await self._stt.transcribe_buffer(np.concatenate(chunks).tobytes())
+            options = (
+                {"preferred_language": self._conversation_language}
+                if active
+                and self._conversation_language
+                and not self._music_requires_address()
+                else {}
+            )
+            text = await self._stt.transcribe_buffer(
+                np.concatenate(chunks).tobytes(), **options
+            )
         return text.strip()
 
     async def _model_chunks(self, messages):
@@ -494,14 +666,11 @@ class Orchestrator:
         provider_wait = 0.0
         chars = 0
         first = True
-        response_mode = (
-            "final" if self._config.llm_provider == "openclaw" else "streaming"
-        )
         with stage_timer(
             "llm",
-            provider=self._config.llm_provider,
+            provider="openclaw",
             model=self._config.chat_model,
-            response_mode=response_mode,
+            response_mode="final",
         ) as metrics:
             async with aclosing(self._chat.chat_stream(messages)) as stream:
                 try:
@@ -519,7 +688,7 @@ class Orchestrator:
                             log_timing(
                                 "llm_first_text",
                                 time.perf_counter() - started,
-                                response_mode=response_mode,
+                                response_mode="final",
                             )
                         yield chunk
                 finally:
@@ -528,31 +697,46 @@ class Orchestrator:
 
     async def _think_and_speak(self, transcript: str) -> None:
         self._transition(State.THINKING)
+        self._show_phase("thinking", transcript)
+        name_only = (
+            transcript.strip().casefold() == self._config.assistant_name.casefold()
+        )
+        reply_language = None
+        if self._audio is not None:
+            if not name_only:
+                reply_language = requested_conversation_language(
+                    transcript
+                ) or transcript_language(transcript)
+            reply_language = reply_language or self._conversation_language
         if self._config.log_transcripts:
             log_dialogue(
                 "MODEL_INPUT",
                 text=transcript,
                 input_mode="voice" if self._audio is not None else "text",
+                reply_language=reply_language,
             )
         reply_started = time.perf_counter()
-        name_only = (
-            transcript.strip().casefold() == self._config.assistant_name.casefold()
-        )
         history = (
             self._conversation_history[-2 * (self._config.max_history_turns - 1) :]
             if self._config.max_history_turns > 1
             else []
         )
+        user_message = {"role": "user", "content": transcript}
+        if self._files is not None:
+            # The model can ask for notes before this turn has a reply.
+            self._files.record_message(user_message)
         messages = [
             {
                 "role": "system",
                 "content": build_system_prompt(
                     self._config.assistant_name,
-                    agent=self._config.llm_provider == "openclaw",
+                    agent=True,
+                    reply_language=reply_language,
+                    tool_modules=self._config.openclaw_tool_modules,
                 ),
             },
             *history,
-            {"role": "user", "content": transcript},
+            user_message,
         ]
         if self._audio is not None:
             messages.insert(1, {"role": "system", "content": VOICE_INPUT_INSTRUCTIONS})
@@ -572,13 +756,17 @@ class Orchestrator:
         response = []
         completed_speech = []
         speaking = asyncio.Event()
+        active_clip = ""
+        recent_clips = deque()
         first_sentence = True
-        # OpenClaw supplies an already finalized reply. Splitting it into separate
-        # cloud TTS calls adds a handshake and generation pause after every sentence.
-        whole_reply = (
-            self._config.llm_provider == "openclaw"
-            and self._config.tts_provider == "elevenlabs"
+        guard_echo = (
+            self._audio is not None
+            and self._config.barge_in_enabled
+            and self._config.barge_in_mode == "name"
+            and self._mic_enabled.is_set()
         )
+        # Send most cloud replies in one call to avoid pauses between sentences.
+        whole_reply = self._config.tts_provider == "elevenlabs"
 
         async def enqueue(sentence):
             nonlocal first_sentence
@@ -586,6 +774,19 @@ class Orchestrator:
                 first_sentence = False
                 log_timing("reply_first_sentence", time.perf_counter() - reply_started)
             await sentences.put(sentence)
+
+        async def send_sentences(buffer):
+            parts = re.split(r"(?<=[.!?…])\s+", buffer)
+            for sentence in parts[:-1]:
+                if sentence.strip():
+                    await enqueue(sentence.strip())
+            buffer = parts[-1]
+            while len(buffer) > 240:
+                cut = buffer.rfind(" ", 0, 240)
+                cut = cut if cut > 0 else 240
+                await enqueue(buffer[:cut].strip())
+                buffer = buffer[cut:].lstrip()
+            return buffer
 
         async def produce():
             buffer = ""
@@ -595,16 +796,7 @@ class Orchestrator:
                     buffer += chunk
                     if name_only or whole_reply:
                         continue
-                    parts = re.split(r"(?<=[.!?…])\s+", buffer)
-                    for sentence in parts[:-1]:
-                        if sentence.strip():
-                            await enqueue(sentence.strip())
-                    buffer = parts[-1]
-                    while len(buffer) > 240:
-                        cut = buffer.rfind(" ", 0, 240)
-                        cut = cut if cut > 0 else 240
-                        await enqueue(buffer[:cut].strip())
-                        buffer = buffer[cut:].lstrip()
+                    buffer = await send_sentences(buffer)
             if name_only and buffer.strip():
                 acknowledgment = re.split(
                     r"(?<=[.!?…])\s+", buffer.strip(), maxsplit=1
@@ -614,6 +806,12 @@ class Orchestrator:
                     acknowledgment = acknowledgment[: cut if cut > 0 else 160].rstrip()
                 response[:] = [acknowledgment]
                 buffer = acknowledgment
+            elif whole_reply and guard_echo:
+                from clawsona.barge_in import contains_pause_cue
+
+                # Delay the echo reference for cancellation cues until their clip starts.
+                if contains_pause_cue(buffer):
+                    buffer = await send_sentences(buffer)
             if buffer.strip():
                 await enqueue(buffer.strip())
             if not "".join(response).strip():
@@ -621,6 +819,12 @@ class Orchestrator:
             await sentences.put(None)
 
         async def consume():
+            nonlocal active_clip
+
+            def start_clip():
+                nonlocal active_clip
+                active_clip = sentence
+
             async with AsyncExitStack() as speech:
                 started = False
                 while (sentence := await sentences.get()) is not None:
@@ -629,9 +833,26 @@ class Orchestrator:
                         started = True
                     self._transition(State.SPEAKING)
                     speaking.set()
-                    await self._speak(sentence, interruptible=False)
+                    try:
+                        await self._speak(
+                            sentence,
+                            interruptible=False,
+                            on_start=start_clip if guard_echo else None,
+                        )
+                    finally:
+                        if active_clip:
+                            recent_clips.append((time.perf_counter(), active_clip))
+                            active_clip = ""
                     completed_speech.append(sentence)
             self._transition(State.THINKING)
+
+        def spoken_text():
+            # Keep the text for the microphone window that the recognizer uses.
+            window_s = 2 * self._config.barge_in_check_interval_ms / 1000
+            cutoff = time.perf_counter() - window_s
+            while recent_clips and recent_clips[0][0] < cutoff:
+                recent_clips.popleft()
+            return " ".join([*(clip for _, clip in recent_clips), active_clip]).strip()
 
         async def deliver():
             async with AsyncExitStack() as stack:
@@ -643,22 +864,19 @@ class Orchestrator:
                     group.create_task(consume())
 
         with stage_timer("reply_total"):
-            interrupted = await self._with_barge_in(
-                deliver, lambda: "".join(response), speaking
-            )
+            interrupted = await self._with_barge_in(deliver, spoken_text, speaking)
         if not interrupted:
             self._interruption_context = False
-        self._conversation_history = [
-            *history,
-            {"role": "user", "content": transcript},
-            {
-                "role": "assistant",
-                "content": (
-                    " ".join(
-                        [*completed_speech, "[Spoken answer interrupted by the user.]"]
-                    )
-                    if interrupted
-                    else "".join(response)
-                ),
-            },
-        ]
+        assistant_message = {
+            "role": "assistant",
+            "content": (
+                " ".join(
+                    [*completed_speech, "[Spoken answer interrupted by the user.]"]
+                )
+                if interrupted
+                else "".join(response)
+            ),
+        }
+        self._conversation_history = [*history, user_message, assistant_message]
+        if self._files is not None:
+            self._files.record_message(assistant_message)

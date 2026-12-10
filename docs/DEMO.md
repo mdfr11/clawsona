@@ -13,8 +13,8 @@ Aim for 30–45 seconds and use only public, non-personal content:
    “Mira, can we practice English?” Let the real reply play.
 2. Ask a short follow-up without repeating the name. Keep the thinking pause
    inside the sentence to show the endpoint behavior.
-3. Ask a weather question with an explicit city. Let OpenClaw invoke the tool
-   and return the real current result. Do not prefill or edit in a forecast.
+3. Ask for current information, such as a forecast for a specific city. Let
+   OpenClaw search the web and answer from the results.
 
 Capture the speaker and the console timings, with transcript logging enabled
 only for this public conversation. Never show `.env`, tokens, provider dashboards

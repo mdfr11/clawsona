@@ -3,11 +3,12 @@ import asyncio
 import logging
 import signal
 import sys
+from contextlib import AsyncExitStack, nullcontext
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from clawsona.chat import create_chat_client
 from clawsona.config import Settings
+from clawsona.openclaw_client import create_chat_client
 from clawsona.timing import format_duration, stage_timer, trace_turn
 
 logger = logging.getLogger(__name__)
@@ -34,18 +35,28 @@ def setup_logging(level="INFO", log_file=None) -> None:
     logging.getLogger("httpx2").setLevel(logging.WARNING)
 
 
-async def async_main(config: Settings | None = None, *, music=None) -> None:
+async def async_main(
+    config: Settings | None = None, *, music=None, display=None, files=None
+) -> None:
+    from clawsona.local_speech import open_stt
+
+    config = config or Settings()
+    chat = create_chat_client(config)
+    async with AsyncExitStack() as stack:
+        with stage_timer("startup_stt", provider=config.stt_provider):
+            stt = await stack.enter_async_context(open_stt(config))
+        await _run_voice(config, stt, chat, music, display, files)
+
+
+async def _run_voice(config, stt, chat, music, display, files) -> None:
     from clawsona.audio_io import AudioCapture
-    from clawsona.local_speech import create_stt, create_tts
+    from clawsona.display import serve_display
+    from clawsona.echo_filter import PlaybackEchoFilter, observe_playback
+    from clawsona.local_speech import create_tts
     from clawsona.orchestrator import Orchestrator
     from clawsona.vad import CHUNK_SIZE, VADDetector
     from clawsona.wakeword import WakeWordDetector
 
-    config = config or Settings()
-    chat = create_chat_client(config)
-    # Fail early with actionable messages before opening any audio streams.
-    with stage_timer("startup_stt", provider=config.stt_provider):
-        stt = create_stt(config)
     with stage_timer("startup_tts", provider=config.tts_provider):
         tts = create_tts(config)
     wakeword = (
@@ -53,26 +64,56 @@ async def async_main(config: Settings | None = None, *, music=None) -> None:
         if config.activation == "name"
         else None
     )
-    audio = AudioCapture(config.sample_rate, CHUNK_SIZE, device=config.input_device)
+    echo_filter = (
+        PlaybackEchoFilter(config.sample_rate, frame_size=CHUNK_SIZE)
+        if config.barge_in_enabled
+        and config.barge_in_mode == "name"
+        and config.barge_in_echo_filter
+        else None
+    )
+    audio = AudioCapture(
+        config.sample_rate,
+        CHUNK_SIZE,
+        device=config.input_device,
+        echo_filter=echo_filter,
+    )
     with stage_timer("startup_vad"):
         vad = VADDetector(
             config.vad_silence_duration_ms,
             config.vad_min_speech_ms,
             config.vad_threshold,
         )
-    orch = Orchestrator(config, audio, wakeword, vad, stt, chat, tts, music=music)
+    orch = Orchestrator(
+        config,
+        audio,
+        wakeword,
+        vad,
+        stt,
+        chat,
+        tts,
+        music=music,
+        display=display,
+        files=files,
+    )
     logger.info(
-        "STT=%s, TTS=%s, LLM=%s/%s",
+        "STT=%s, TTS=%s, LLM=%s",
         config.stt_provider,
         config.tts_provider,
-        config.llm_provider,
         config.chat_model,
     )
+    logger.info("Модули: %s", ", ".join(sorted(config.enabled_modules)) or "выключены")
     if config.stt_provider == "local":
+        if config.whisper_backend == "whisper_cpp":
+            model = config.whisper_cpp_model
+            backend = "whisper.cpp"
+        else:
+            model = config.whisper_model
+            backend = "faster-whisper CPU int8"
         logger.info(
-            "Whisper %s: язык %s, CPU int8, потоков %d, beam %d, "
+            "Whisper %s (%s): язык %s, потоков %d, beam %d, "
             "буфер начала речи %s, пауза завершения реплики %s",
-            config.whisper_model,
+            model,
+            backend,
             config.stt_language,
             config.whisper_cpu_threads,
             config.whisper_beam_size,
@@ -92,11 +133,13 @@ async def async_main(config: Settings | None = None, *, music=None) -> None:
     if config.barge_in_enabled:
         logger.info(
             "Прерывание ответа: %s",
-            f"обращением по имени «{config.assistant_name}»"
+            f"по имени «{config.assistant_name}» или короткой командой остановки"
             if config.barge_in_mode == "name"
             else "любой фразой (для наушников)",
         )
-    if config.music_enabled:
+    if echo_filter is not None:
+        logger.info("Включён фильтр эха собственной озвучки (%s)", echo_filter.backend)
+    if music is not None:
         logger.info(
             "Во время музыки: %s",
             {
@@ -105,11 +148,28 @@ async def async_main(config: Settings | None = None, *, music=None) -> None:
                 "all": "свободный диалог без имени",
             }[config.music_follow_up],
         )
-    print(
-        f"{config.assistant_name}: можно говорить. {activation}. Для выхода — Ctrl+C.",
-        flush=True,
+    screen = (
+        serve_display(
+            config,
+            display,
+            orch.set_microphone_muted,
+            music,
+            interrupt_reply=orch.interrupt_reply,
+        )
+        if display is not None
+        else nullcontext()
     )
-    await orch.run()
+    try:
+        with observe_playback(echo_filter):
+            async with screen:
+                print(
+                    f"{config.assistant_name}: можно говорить. {activation}. Для выхода — Ctrl+C.",
+                    flush=True,
+                )
+                await orch.run()
+    finally:
+        if echo_filter is not None:
+            echo_filter.close()
 
 
 class ConsoleTTS:
@@ -117,11 +177,18 @@ class ConsoleTTS:
         print(text, flush=True)
 
 
-async def text_main(config: Settings) -> None:
+async def text_main(config: Settings, *, files=None) -> None:
     from clawsona.orchestrator import Orchestrator
 
     orch = Orchestrator(
-        config, None, None, None, None, create_chat_client(config), ConsoleTTS()
+        config,
+        None,
+        None,
+        None,
+        None,
+        create_chat_client(config),
+        ConsoleTTS(),
+        files=files,
     )
     print(
         f"{config.assistant_name}: текстовый режим. /reset — новый разговор, /quit — выход."
@@ -151,9 +218,18 @@ async def text_main(config: Settings) -> None:
 async def dispatch(args) -> int:
     from clawsona.models import prepare_models
 
-    config = Settings(
-        **({"piper_voice": args.voice, "tts_provider": "piper"} if args.voice else {})
+    overrides = (
+        {"piper_voice": args.voice, "tts_provider": "piper"} if args.voice else {}
     )
+    if args.display:
+        overrides["display_enabled"] = True
+    config = Settings(**overrides)
+    if (
+        args.display
+        and config.clawsona_modules is not None
+        and "display" not in config.enabled_modules
+    ):
+        config.clawsona_modules = (*config.clawsona_modules, "display")
     setup_logging(config.log_level, config.log_file)
     task = asyncio.current_task()
     loop = asyncio.get_running_loop()
@@ -176,6 +252,9 @@ async def dispatch(args) -> int:
     elif args.command == "tools":
         from clawsona.tool_server import serve_tools
 
+        if not config.openclaw_tool_modules:
+            print("Модули для OpenClaw выключены.", flush=True)
+            return 0
         async with serve_tools(config):
             print("Локальные инструменты OpenClaw запущены.", flush=True)
             await asyncio.Event().wait()
@@ -197,7 +276,13 @@ async def dispatch(args) -> int:
             "startup_tts", provider="piper" if args.voice else config.tts_provider
         ):
             tts = (
-                PiperTTS(config.piper_model_path, device=config.output_device)
+                PiperTTS(
+                    config.piper_model_path,
+                    device=config.output_device,
+                    speed=config.piper_english_speed
+                    if args.voice.startswith("en_")
+                    else 1.0,
+                )
                 if args.voice
                 else create_tts(config)
             )
@@ -229,24 +314,32 @@ async def dispatch(args) -> int:
         import sounddevice as sd
 
         print(sd.query_devices())
-    elif args.command == "text" or args.text:
-        if config.llm_provider == "openclaw":
-            from clawsona.openclaw_setup import ensure_gateway
-            from clawsona.tool_server import serve_tools
-
-            async with serve_tools(config), ensure_gateway(config):
-                await text_main(config)
-        else:
-            await text_main(config)
     else:
-        if config.llm_provider == "openclaw":
-            from clawsona.openclaw_setup import ensure_gateway
-            from clawsona.tool_server import serve_tools
+        from clawsona.openclaw_setup import ensure_gateway
+        from clawsona.tool_server import create_file_actions, serve_tools
 
-            async with serve_tools(config) as music, ensure_gateway(config):
-                await async_main(config, music=music)
-        else:
-            await async_main(config)
+        text_mode = args.command == "text" or args.text
+        display = None
+        if not text_mode and "display" in config.enabled_modules:
+            from clawsona.display import DisplayState
+
+            display = DisplayState(config)
+
+        def show_file(file):
+            if display is not None:
+                display.show_file(file)
+            elif file.text and file.text != file.voice:
+                print(file.terminal_text(), flush=True)
+
+        files = create_file_actions(config)
+        async with (
+            serve_tools(config, files=files, show_file=show_file) as music,
+            ensure_gateway(config),
+        ):
+            if text_mode:
+                await text_main(config, files=files)
+            else:
+                await async_main(config, music=music, display=display, files=files)
     return 0
 
 
@@ -274,6 +367,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--text", action="store_true", help="Текстовый диалог без микрофона"
+    )
+    parser.add_argument(
+        "--display", action="store_true", help="Включить локальный экран (run)"
     )
     parser.add_argument(
         "--only",
@@ -306,6 +402,8 @@ def main() -> None:
         help="Текст для проверки голоса (voice-test)",
     )
     args = parser.parse_args()
+    if args.display and (args.command != "run" or args.text):
+        parser.error("--display поддерживается только в голосовом режиме (run)")
     try:
         code = asyncio.run(dispatch(args))
     except (KeyboardInterrupt, asyncio.CancelledError):
