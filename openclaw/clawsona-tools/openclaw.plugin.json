@@ -1,12 +1,13 @@
 {
   "id": "clawsona-tools",
   "name": "ClawSona tools for OpenClaw",
-  "description": "Local files, web search and personal Yandex Music playback",
-  "contracts": {"tools": ["clawsona_files", "clawsona_search", "clawsona_music"]},
+  "description": "Local files, web search, Gmail and personal Yandex Music playback",
+  "contracts": {"tools": ["clawsona_files", "clawsona_search", "clawsona_music", "clawsona_gmail"]},
   "toolMetadata": {
     "clawsona_files": {"optional": true},
     "clawsona_search": {"optional": true},
-    "clawsona_music": {"optional": true}
+    "clawsona_music": {"optional": true},
+    "clawsona_gmail": {"optional": true}
   },
   "configSchema": {
     "type": "object", "additionalProperties": false,

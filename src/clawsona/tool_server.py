@@ -4,10 +4,13 @@ import secrets
 import uuid
 from contextlib import aclosing, asynccontextmanager
 
-from aiohttp import web
+from aiohttp import ClientSession, web
+from pydantic import ValidationError
 
 from clawsona.agent_tools import web_search
 from clawsona.file_actions import FileActions, FileCommand
+from clawsona.gmail import GMAIL_TIMEOUT, GmailClient, GmailCommand
+from clawsona.gmail_auth import GmailError
 from clawsona.music import YandexMusicPlayer
 from clawsona.openclaw_client import create_chat_client
 from clawsona.timing import correlation_id, stage_timer, timing_context
@@ -15,6 +18,7 @@ from clawsona.timing import correlation_id, stage_timer, timing_context
 logger = logging.getLogger(__name__)
 # Leave time to return the error before the OpenClaw plugin's 120-second limit.
 FILE_TOOL_TIMEOUT_S = 115
+GMAIL_CLIENT = web.AppKey("gmail_client", GmailClient)
 
 
 def create_file_actions(config):
@@ -67,6 +71,14 @@ def create_tool_app(config, music=None, *, files=None, show_file=None):
             return web.json_response({"error": message[:300]}, status=400)
 
     app = web.Application(middlewares=[authorize], client_max_size=160 * 1024)
+    if "gmail" in enabled:
+
+        async def gmail_client(app):
+            async with ClientSession(timeout=GMAIL_TIMEOUT) as session:
+                app[GMAIL_CLIENT] = GmailClient(session, config.gmail_credentials_file)
+                yield
+
+        app.cleanup_ctx.append(gmail_client)
 
     async def execute(request):
         operation = request.match_info["operation"]
@@ -132,6 +144,17 @@ def create_tool_app(config, music=None, *, files=None, show_file=None):
             result = await web_search(
                 data.get("query", ""), config.deepseek_api_key, **options
             )
+        elif operation == "gmail":
+            try:
+                command = GmailCommand.model_validate(data)
+                with stage_timer("gmail_action", action=command.action):
+                    result = await request.app[GMAIL_CLIENT].run(command)
+            except ValidationError:
+                return web.json_response(
+                    {"error": "Проверьте параметры команды Gmail."}, status=400
+                )
+            except GmailError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
         elif operation == "music":
             options = {key: data[key] for key in ("volume", "step") if key in data}
             try:

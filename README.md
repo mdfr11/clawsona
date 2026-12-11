@@ -164,6 +164,10 @@ On Apple Silicon, install `whisper-cpp` with Homebrew and set
 Turbo. Run `clawsona setup --only stt` once to download the local weights.
 ClawSona starts and stops the recognizer when the voice session runs.
 
+The optional Gmail module can search mail, read conversations, and save drafts
+on request. Use a Google Desktop OAuth client to connect an account on the
+machine that runs ClawSona. See the [Gmail setup guide](docs/README.ru.md#gmail).
+
 Yandex Music is experimental and disabled by default. It uses an unofficial
 client, an additional `music` extra, the local mpv player and a personal account/subscription.
 Voice controls include louder/quieter, an exact volume, pause/resume, stop and

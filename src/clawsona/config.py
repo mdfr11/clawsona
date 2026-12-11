@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     clawsona_tools_token: str = Field("", repr=False)
     clawsona_tools_port: int = Field(18792, ge=1024, le=65535)
     clawsona_modules: Annotated[tuple[ModuleName, ...] | None, NoDecode] = None
+    gmail_credentials_file: Path = Field(
+        default_factory=lambda: Path.home() / ".local/share/clawsona/gmail-auth.json"
+    )
     yandex_music_token: str = Field("", repr=False)
     music_enabled: bool = False
     music_volume: int = Field(50, ge=0, le=100)
@@ -162,7 +165,9 @@ class Settings(BaseSettings):
     def parse_log_file(cls, value):
         return Path(value).expanduser().resolve() if value else None
 
-    @field_validator("models_dir", "file_export_dir", mode="after")
+    @field_validator(
+        "models_dir", "file_export_dir", "gmail_credentials_file", mode="after"
+    )
     @classmethod
     def expand_path(cls, value: Path) -> Path:
         return value.expanduser().resolve()

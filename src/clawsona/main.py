@@ -249,6 +249,19 @@ async def dispatch(args) -> int:
         from clawsona.yandex_auth import login
 
         await login()
+    elif args.command == "gmail-login":
+        from clawsona.gmail_auth import login
+
+        await asyncio.to_thread(
+            login,
+            config.gmail_credentials_file,
+            args.client_secrets,
+            drafts=args.drafts,
+            no_browser=args.no_browser,
+            port=args.oauth_port,
+        )
+        access = "чтение и черновики" if args.drafts else "чтение"
+        print(f"Gmail подключён ({access}).", flush=True)
     elif args.command == "tools":
         from clawsona.tool_server import serve_tools
 
@@ -361,6 +374,7 @@ def main() -> None:
             "openclaw-gateway",
             "tools",
             "yandex-login",
+            "gmail-login",
             "voice-test",
             "elevenlabs-voices",
         ],
@@ -391,6 +405,21 @@ def main() -> None:
         "--no-audio", action="store_true", help="Пропустить проверку устройств (doctor)"
     )
     parser.add_argument(
+        "--client-secrets", type=Path, help="JSON клиента Google OAuth (gmail-login)"
+    )
+    parser.add_argument(
+        "--drafts", action="store_true", help="Разрешить черновики (gmail-login)"
+    )
+    parser.add_argument(
+        "--no-browser", action="store_true", help="Вывести ссылку входа (gmail-login)"
+    )
+    parser.add_argument(
+        "--oauth-port",
+        type=int,
+        default=8765,
+        help="Локальный порт OAuth (gmail-login)",
+    )
+    parser.add_argument(
         "--voice", help="Разовый выбор модели Piper (setup, voice-test, run)"
     )
     parser.add_argument(
@@ -404,6 +433,11 @@ def main() -> None:
     args = parser.parse_args()
     if args.display and (args.command != "run" or args.text):
         parser.error("--display поддерживается только в голосовом режиме (run)")
+    if args.command == "gmail-login":
+        if not args.client_secrets:
+            parser.error("gmail-login требует --client-secrets ПУТЬ")
+        if not 1024 <= args.oauth_port <= 65535:
+            parser.error("--oauth-port должен быть от 1024 до 65535")
     try:
         code = asyncio.run(dispatch(args))
     except (KeyboardInterrupt, asyncio.CancelledError):

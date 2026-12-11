@@ -107,6 +107,14 @@ async def doctor(config, check_llm=False, check_audio=True, check_speech=False) 
                 "Выполните uv run --extra music clawsona yandex-login",
             ),
         )
+    if "gmail" in config.enabled_modules:
+        from clawsona.gmail_auth import COMPOSE, load_credentials
+
+        def gmail_access():
+            scopes = load_credentials(config.gmail_credentials_file)["scopes"]
+            return "чтение и черновики" if COMPOSE in scopes else "чтение"
+
+        report("Локальная авторизация Gmail", gmail_access)
     report("Имя ассистента", lambda: config.assistant_name)
     report("Варианты обращения", lambda: ", ".join(config.assistant_aliases) or "нет")
     if check_audio:

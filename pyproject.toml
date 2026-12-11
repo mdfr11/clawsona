@@ -33,6 +33,7 @@ dependencies = [
 
 [project.optional-dependencies]
 music = ["yandex-music>=2.2,<4"]
+gmail = ["google-auth-oauthlib>=1.2,<2"]
 cloud-speech = [
     "deepgram-sdk>=7.3,<8",
     "edge-tts>=7.2,<8",

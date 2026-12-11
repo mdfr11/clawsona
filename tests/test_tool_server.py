@@ -26,7 +26,7 @@ async def test_selected_tools_block_disabled_routes(mocker):
         TestServer(create_tool_app(config)) as server,
         aiohttp.ClientSession() as session,
     ):
-        for route in ("/music", "/weather", "/files"):
+        for route in ("/music", "/weather", "/files", "/gmail"):
             async with session.post(
                 server.make_url(route),
                 headers={"Authorization": "Bearer test"},
