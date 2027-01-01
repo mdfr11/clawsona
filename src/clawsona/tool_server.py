@@ -12,7 +12,7 @@ from clawsona.file_actions import FileActions, FileCommand
 from clawsona.gmail import GMAIL_TIMEOUT, GmailClient, GmailCommand
 from clawsona.gmail_auth import GmailError
 from clawsona.music import YandexMusicPlayer
-from clawsona.openclaw_client import create_chat_client
+from clawsona.openclaw_client import create_chat_client, draft_approved
 from clawsona.timing import correlation_id, stage_timer, timing_context
 
 logger = logging.getLogger(__name__)
@@ -89,10 +89,19 @@ def create_tool_app(config, music=None, *, files=None, show_file=None):
 
         app.cleanup_ctx.append(gmail_client)
 
+    async def confirm_draft(request):
+        draft = request.headers.get("X-ClawSona-Draft", "")
+        if not await draft_approved(draft):
+            raise web.HTTPConflict(text="Реплика не подтверждена")
+        return web.Response(status=204)
+
     async def execute(request):
         operation = request.match_info["operation"]
         if operation not in enabled:
             raise web.HTTPNotFound()
+        draft = request.headers.get("X-ClawSona-Draft")
+        if draft is not None and not await draft_approved(draft):
+            raise web.HTTPConflict(text="Реплика не подтверждена")
         tool_call = correlation_id(request.headers.get("X-ClawSona-Tool-Call"))
         gateway_run = correlation_id(request.headers.get("X-ClawSona-Gateway-Run"))
         trace = {"tool_call": tool_call or uuid.uuid4().hex[:8]}
@@ -182,6 +191,8 @@ def create_tool_app(config, music=None, *, files=None, show_file=None):
             raise web.HTTPNotFound()
         return web.json_response(result)
 
+    if config.vad_early_reply:
+        app.router.add_post("/draft", confirm_draft)
     app.router.add_post("/{operation}", execute)
 
     async def cleanup(_app):
@@ -194,7 +205,7 @@ def create_tool_app(config, music=None, *, files=None, show_file=None):
 
 @asynccontextmanager
 async def serve_tools(config, *, files=None, show_file=None):
-    if not config.openclaw_tool_modules:
+    if not config.openclaw_tool_modules and not config.vad_early_reply:
         yield None
         return
     if not config.clawsona_tools_token:

@@ -55,6 +55,14 @@ def test_gateway_can_disable_fast_chat_without_changing_the_prompt(monkeypatch):
     assert child_env(Settings(_env_file=None))["CLAWSONA_VOICE_PROMPT"] == ""
 
 
+def test_gateway_can_hide_session_status_only_for_fast_chat(monkeypatch):
+    assert child_env(Settings(_env_file=None))["CLAWSONA_CHAT_SESSION_STATUS"] == "1"
+    monkeypatch.setenv("DEEPSEEK_CHAT_SESSION_STATUS", "false")
+    env = child_env(Settings(_env_file=None))
+    assert env["CLAWSONA_CHAT_SESSION_STATUS"] == "0"
+    assert env["CLAWSONA_VOICE_PROMPT"] == VOICE_INPUT_INSTRUCTIONS.strip()
+
+
 def test_module_sync_keeps_other_tools_and_explicit_denials(tmp_path, monkeypatch):
     monkeypatch.setattr("clawsona.openclaw_setup.profile_dir", lambda config: tmp_path)
     target = tmp_path / "openclaw.json"

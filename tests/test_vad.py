@@ -118,6 +118,29 @@ def test_short_pause_can_start_recognition_and_then_resume_without_ending(sessio
     assert events[-1] == "speech_end"
 
 
+@pytest.mark.parametrize(
+    "adaptive, speech_frames, silence_frames, target_ms",
+    [
+        (True, 62, 38, 1200),
+        (True, 63, 57, 1800),
+        (True, 160, 75, 2400),
+        (False, 6, 57, 1800),
+    ],
+)
+def test_short_endpoint_is_optional_and_only_applies_to_short_active_turns(
+    session, adaptive, speech_frames, silence_frames, target_ms
+):
+    values = [0.9] * speech_frames + [0.1] * silence_frames
+    probabilities(session, values)
+    detector = VADDetector(short_silence_ms=1200)
+    detector.reset(adaptive_pause=adaptive)
+    chunk = np.zeros(CHUNK_SIZE, dtype=np.int16)
+    events = [detector.process_chunk(chunk) for _ in values]
+    assert events.count("speech_end") == 1
+    assert events[-1] == "speech_end"
+    assert detector.last_end_silence_target_ms == target_ms
+
+
 def test_adaptive_pause_keeps_a_continuation_after_a_long_thinking_pause(session):
     values = [0.9] * 160 + [0.1] * 65 + [0.9] * 6 + [0.1] * 75
     probabilities(session, values)

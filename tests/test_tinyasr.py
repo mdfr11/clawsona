@@ -7,7 +7,9 @@ import pytest
 
 from clawsona.config import Settings
 from clawsona.local_speech import open_stt
+from clawsona.openclaw_client import OpenClawClient
 from clawsona.orchestrator import Orchestrator
+from clawsona.timing import trace_turn
 from clawsona.vad import CHUNK_SIZE
 
 tinyasr = pytest.importorskip("tinyasr")
@@ -33,6 +35,85 @@ def settings():
 
 def committed(text):
     return tinyasr.Commit((tinyasr.Word(text, 0, 0.4, False),))
+
+
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("direct", [False, True])
+async def test_early_reply_waits_for_the_endpoint_and_discards_on_resume(
+    recognizer, resume, direct
+):
+    _, decoder = recognizer
+    decoder.finish.side_effect = [
+        (committed("Покажи пример."),),
+        (committed("Покажи пример из книги."),),
+    ]
+    config = settings().model_copy(
+        update={
+            "vad_early_reply": True,
+            "deepseek_direct_chat": direct,
+            "deepseek_api_key": "test",
+        }
+    )
+    chat = OpenClawClient("http://127.0.0.1:1/v1", "test")
+    original = chat._session_id
+    requests = []
+    started = asyncio.Event()
+    closed = asyncio.Event()
+    audio = MagicMock()
+    tts = MagicMock(speak=AsyncMock())
+    vad = MagicMock(short_pause=True)
+    events = [
+        "speech_start",
+        "speech_pause",
+        "speech_resume" if resume else "speech_end",
+    ]
+    if resume:
+        events.append("speech_end")
+    vad.process_chunk.side_effect = events
+
+    async def read():
+        if audio.read_async.await_count == 3:
+            await asyncio.wait_for(started.wait(), 1)
+            assert chat._session_id == original
+            tts.speak.assert_not_awaited()
+        return np.full(CHUNK_SIZE, 100, dtype=np.int16)
+
+    async def reply(messages, *, stream=True, draft=None):
+        requests.append((messages[-1]["content"], draft))
+        if draft or (direct and len(requests) == 1):
+            started.set()
+            try:
+                yield "Предварительный ответ."
+            finally:
+                closed.set()
+        else:
+            assert closed.is_set()
+            yield "Полный ответ."
+
+    audio.read_async = AsyncMock(side_effect=read)
+    chat.chat_stream = reply
+    async with open_stt(config) as stt:
+        orch = Orchestrator(config, audio, None, vad, stt, chat, tts)
+        if direct:
+            orch._direct.chat_stream = reply
+        with trace_turn() as turn:
+            await orch._handle_turn(True, 0, True, turn)
+    text, draft = requests[0]
+    assert text == "Покажи пример."
+    assert (draft is None) == direct
+    if direct:
+        assert chat._pending_direct_turns == 1
+    else:
+        assert draft.approved is not resume
+    if resume:
+        assert requests[1] == ("Покажи пример из книги.", None)
+        assert chat._session_id == original
+        assert orch._conversation_history[0]["content"] == requests[1][0]
+        tts.speak.assert_awaited_once_with("Полный ответ.")
+    else:
+        assert len(requests) == 1
+        assert chat._session_id == (original if direct else draft.id)
+        tts.speak.assert_awaited_once_with("Предварительный ответ.")
 
 
 async def test_stream_keeps_preroll_and_continuation_across_pause(recognizer):

@@ -139,7 +139,14 @@ ClawSona disables thinking in DeepSeek Flash for ordinary voice conversations.
 It keeps thinking on for explicit search requests and enables it after a tool
 call. Set `DEEPSEEK_FAST_CHAT=false` and restart the ClawSona gateway to use
 DeepSeek's default mode for all turns.
-With search off, streaming works when no other tool modules are active.
+Set `DEEPSEEK_DIRECT_CHAT=true` with `OPENCLAW_STREAMING=true` to try direct
+DeepSeek SSE for ordinary voice replies. ClawSona checks the current request
+and the previous exchange for signs of search or tool use. It sends those
+requests to OpenClaw and passes along any intervening dialogue once.
+With fast chat enabled, set `DEEPSEEK_CHAT_SESSION_STATUS=false` and restart
+the gateway to omit `session_status` from ordinary voice requests. Search,
+tool follow-ups and recognized session queries retain access to it.
+With search off, OpenClaw streams when no other tool modules are active.
 Set `OPENCLAW_STREAMING=false` to wait for the full reply.
 
 ## Configuration and optional features
@@ -160,6 +167,8 @@ selection, language practice, performance tuning, timings and Linux autostart.
 | `PIPER_ENGLISH_SPEED=1.0` | English Piper speaking speed. Use `0.8` for slower speech |
 | `FOLLOW_UP_WITHOUT_NAME=true` | Continue the conversation without repeating the name |
 | `VAD_ADAPTIVE_PAUSE=false` | Set to `true` to start local recognition during pauses. This setting gives long follow-ups more time to continue. |
+| `VAD_EARLY_REPLY=false` | With TinyASR, adaptive pauses and SSE, prepare a reply during a short pause in an active conversation. Resume speech to cancel. Playback and tools wait for the normal endpoint. Restart the managed gateway after changing this setting. |
+| `VAD_SHORT_SILENCE_MS` | Optional cutoff for active turns under two seconds with adaptive pauses on. A pause after the first few words can split a longer utterance. |
 | `BARGE_IN_ENABLED=true`, `BARGE_IN_MODE=name` | Interrupt by name or use a short stop command. Use `speech` with headphones |
 | `BARGE_IN_ECHO_FILTER=true` | Suppress audio from the assistant's own voice before name recognition in `name` mode |
 | `BARGE_IN_CHECK_INTERVAL_MS=1200` | Interval between repeated voice checks |

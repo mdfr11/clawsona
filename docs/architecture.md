@@ -14,6 +14,11 @@ audio, activation, transcription, playback and the local tool HTTP server.
    For long follow-ups, ClawSona starts recognition at the base silence interval
    and continues recording. If speech resumes, ClawSona can start recognition
    again at the next pause.
+   With `VAD_EARLY_REPLY=true`, TinyASR can finish the current stream at a
+   short pause while the microphone keeps recording. The application starts
+   a temporary OpenClaw session and waits for confirmation before playback.
+   If speech resumes, it cancels that request and replays the buffered audio
+   into a fresh TinyASR stream.
 3. TinyASR (`tinyasr_stt.py`) starts at confirmed speech onset, includes the
    pre-roll and decodes on one worker thread as microphone frames arrive.
    It collects committed words through the final endpoint. An empty result for
@@ -36,16 +41,31 @@ audio, activation, transcription, playback and the local tool HTTP server.
    playback controls preserve an existing chat deadline without starting or
    renewing one; confirmed interruptions retain their activation. Strict-name and unrestricted
    music policies can be configured separately.
-   Other requests continue through OpenClaw. Playback acknowledgements preserve
+   Other requests continue to the dialogue model or OpenClaw. Playback acknowledgements preserve
    the language of an active English conversation.
 5. `openclaw_client.py` sends requests to OpenClaw. It reuses the conversation
    session and sends only the latest user message with system instructions.
+   A provisional session receives recent confirmed turns and becomes the
+   active session only after confirmation. The tool server gates actions on
+   that decision. The gateway plugin uses the same decision to abort the
+   DeepSeek request on cancellation.
    `prompts.py` supplies the configured identity and voice-dialogue instructions.
    The managed gateway passes the voice instructions to the ClawSona plugin.
    `deepseek.js` uses them to identify voice requests and sets DeepSeek Flash's
    `thinking.type` on each chat completion. It checks the current request and
    recent context for search intent, then enables thinking on tool continuations.
-6. Voice replies use SSE when search is enabled or no tool modules are active.
+   With `DEEPSEEK_CHAT_SESSION_STATUS=false`, the same hook omits the
+   `session_status` tool and its generated instructions from ordinary voice
+   requests. The plugin also blocks stray calls to this tool during that turn.
+   The gateway retains its tool policy and the other tools remain available.
+   With `DEEPSEEK_DIRECT_CHAT=true` and streaming enabled, `deepseek_chat.py`
+   handles ordinary voice turns directly. The routing check considers the
+   current text and the previous exchange. The direct request uses the
+   conversational prompt, bounded local history and no tool definitions.
+   On return to the gateway the client supplies only the intervening dialogue
+   to an existing session. A provisional gateway session gets the full bounded
+   history. Both clients use `llm_stream.py` for SSE.
+6. OpenClaw voice replies use SSE when search is enabled or no tool modules are active.
    OpenClaw runs the search on the server. ClawSona reads the reply from the
    same request and sends complete sentences to synthesis as they arrive.
    When search is off and another tool module is active, ClawSona waits for

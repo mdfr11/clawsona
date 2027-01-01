@@ -11,12 +11,20 @@ LONG_UTTERANCE_MS = 5000
 class VADDetector:
     """Stateful Silero ONNX speech detector using faster-whisper's bundled model."""
 
-    def __init__(self, silence_duration_ms=1800, min_speech_ms=180, threshold=0.6):
+    def __init__(
+        self,
+        silence_duration_ms=1800,
+        min_speech_ms=180,
+        threshold=0.6,
+        *,
+        short_silence_ms=None,
+    ):
         from faster_whisper.vad import get_vad_model
 
         self._session = get_vad_model().session
         self._threshold = threshold
         self._silence_duration_ms = silence_duration_ms
+        self._short_silence_ms = short_silence_ms
         self._min_speech_ms = min_speech_ms
         self.reset()
 
@@ -77,9 +85,20 @@ class VADDetector:
         return None
 
     def _end_silence_target(self) -> int:
-        if self._adaptive_pause and self._speech_span_ms >= LONG_UTTERANCE_MS:
+        if not self._adaptive_pause:
+            return self._silence_duration_ms
+        if (
+            self._speech_span_ms < SHORT_UTTERANCE_MS
+            and self._short_silence_ms is not None
+        ):
+            return min(self._silence_duration_ms, self._short_silence_ms)
+        if self._speech_span_ms >= LONG_UTTERANCE_MS:
             return min(5000, self._silence_duration_ms + 600)
         return self._silence_duration_ms
+
+    @property
+    def short_pause(self) -> bool:
+        return self._pause_candidate and self._speech_span_ms < SHORT_UTTERANCE_MS
 
     def reset(self, *, adaptive_pause: bool = False) -> None:
         self._adaptive_pause = adaptive_pause

@@ -1,10 +1,47 @@
-import json
+import asyncio
 import uuid
 from collections.abc import AsyncIterator
+from weakref import WeakValueDictionary
 
 import aiohttp
 
+from clawsona.llm_stream import stream_reply
 from clawsona.timing import correlation_id, stage_timer
+
+_drafts = WeakValueDictionary()
+
+
+class DraftSession:
+    """Keep a tentative turn out of the conversation until speech has ended."""
+
+    def __init__(self, client):
+        self.client = client
+        self.id = f"clawsona-draft:{uuid.uuid4().hex}"
+        self.ready = asyncio.Event()
+        self.approved = False
+        _drafts[self.id] = self
+
+    def confirm(self):
+        if self.ready.is_set():
+            raise RuntimeError("Предварительный запрос уже завершён")
+        self.client._session_id = self.id
+        self.client._confirmed_draft = self
+        self.client._pending_direct_turns = 0
+        self.approved = True
+        self.ready.set()
+
+    def discard(self):
+        if not self.approved:
+            _drafts.pop(self.id, None)
+            self.ready.set()
+
+
+async def draft_approved(session_id: str) -> bool:
+    draft = _drafts.get(session_id)
+    if draft is None:
+        return False
+    await draft.ready.wait()
+    return draft.approved
 
 
 class OpenClawClient:
@@ -22,9 +59,17 @@ class OpenClawClient:
 
     def reset_session(self):
         self._session_id = f"clawsona:{uuid.uuid4()}"
+        self._confirmed_draft = None
+        self._pending_direct_turns = 0
+
+    def record_direct_turn(self):
+        self._pending_direct_turns += 1
+
+    def new_draft(self):
+        return DraftSession(self)
 
     async def chat_stream(
-        self, messages: list[dict], *, notes=False, stream=False
+        self, messages: list[dict], *, notes=False, stream=False, draft=None
     ) -> AsyncIterator[str]:
         # Gateway owns tool history. Replaying the complete local history into
         # an existing Gateway session duplicates turns and tool side effects.
@@ -33,10 +78,25 @@ class OpenClawClient:
             raise ValueError("Нет реплики пользователя")
         if notes and self._notes_model is None:
             raise RuntimeError("Агент для конспектов OpenClaw не настроен")
-        request_messages = [m for m in messages if m.get("role") == "system"] + [latest]
+        request_messages = [m for m in messages if m.get("role") == "system"]
+        if self._pending_direct_turns and not notes:
+            # Only turns that bypassed the Gateway are missing from this session.
+            history = [m for m in messages if m.get("role") in ("user", "assistant")]
+            request_messages.extend(history[-(2 * self._pending_direct_turns + 1) :])
+        else:
+            request_messages.append(latest)
+        if draft is not None:
+            # A fresh session has no previous messages. Supply only confirmed
+            # turns, as context, without replaying prior tool calls.
+            request_messages = [
+                {"role": "system", "content": f"<!--{draft.id}-->"},
+                *messages,
+            ]
         payload = {
             "model": self._notes_model if notes else self.model,
-            "user": f"clawsona-notes:{uuid.uuid4()}" if notes else self._session_id,
+            "user": f"clawsona-notes:{uuid.uuid4()}"
+            if notes
+            else (draft.id if draft is not None else self._session_id),
             "stream": stream and not notes,
             "messages": request_messages,
         }
@@ -53,8 +113,12 @@ class OpenClawClient:
                             raise RuntimeError(
                                 f"OpenClaw HTTP {response.status}. Проверьте шлюз и clawsona openclaw-setup."
                             )
+                        if not notes and draft is None:
+                            self._pending_direct_turns = 0
                         if payload["stream"]:
-                            async for chunk in self._stream_reply(response, metrics):
+                            async for chunk in stream_reply(
+                                response, metrics, provider="OpenClaw"
+                            ):
                                 yield chunk
                             return
                         data = await response.json()
@@ -70,57 +134,6 @@ class OpenClawClient:
             ) from exc
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise RuntimeError("Некорректный ответ OpenClaw") from exc
-
-    @staticmethod
-    async def _stream_reply(response, metrics):
-        if response.content_type != "text/event-stream":
-            raise RuntimeError("OpenClaw не открыл поток SSE")
-
-        data_lines = []
-        has_text = False
-        async for raw_line in response.content:
-            line = raw_line.rstrip(b"\r\n")
-            if line.startswith(b"data:"):
-                data_lines.append(line[5:].removeprefix(b" "))
-            if line or not data_lines:
-                continue
-
-            data = b"\n".join(data_lines)
-            data_lines.clear()
-            if data == b"[DONE]":
-                if not has_text:
-                    raise RuntimeError("OpenClaw вернул пустой поток")
-                return
-
-            event = json.loads(data)
-            if not isinstance(event, dict):
-                raise ValueError("Ожидался объект SSE")
-            if event.get("error") is not None:
-                raise RuntimeError("OpenClaw завершил поток с ошибкой")
-            if "gateway_run" not in metrics and (
-                run_id := correlation_id(event.get("id"))
-            ):
-                metrics["gateway_run"] = run_id
-            for choice in event.get("choices", []):
-                delta = choice["delta"]
-                if not isinstance(delta, dict):
-                    raise ValueError("Ожидался объект delta")
-                text = delta.get("content")
-                if text is None:
-                    continue
-                if not isinstance(text, str):
-                    raise ValueError("Ожидался текст SSE")
-                # Older Gateways can report an internal failure as a text chunk.
-                if (
-                    text == "Error: internal error"
-                    and choice.get("finish_reason") == "stop"
-                ):
-                    raise RuntimeError("OpenClaw завершил поток с ошибкой")
-                has_text = has_text or bool(text.strip())
-                if text:
-                    yield text
-
-        raise RuntimeError("Поток OpenClaw оборвался до завершения ответа")
 
 
 def create_chat_client(config) -> OpenClawClient:

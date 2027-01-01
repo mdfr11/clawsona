@@ -8,6 +8,7 @@ from contextlib import AsyncExitStack, aclosing, nullcontext
 
 import numpy as np
 
+from clawsona.deepseek_chat import DeepSeekChat, needs_openclaw
 from clawsona.languages import requested_conversation_language, transcript_language
 from clawsona.music_commands import music_reply, parse_music_command
 from clawsona.prompts import VOICE_INPUT_INSTRUCTIONS, build_system_prompt
@@ -34,6 +35,48 @@ STOP_PHRASES = {
     "see you",
 }
 RESET_PHRASES = {"новый разговор", "забудь разговор", "начнём заново", "начнем заново"}
+
+
+class _EarlyReply:
+    """Prime the first chunk without speaking or committing the turn."""
+
+    def __init__(self):
+        self.session = None
+        self.text = ""
+        self.chunks = None
+        self.first = None
+
+    def start(self, text, chunks):
+        self.text = text
+        self.chunks = chunks
+        self.first = asyncio.create_task(anext(chunks))
+
+    def matches(self, transcript):
+        return (
+            self.text == transcript
+            and self.first is not None
+            and (
+                not self.first.done()
+                or not self.first.cancelled()
+                and self.first.exception() is None
+            )
+        )
+
+    async def close(self):
+        self.text = ""
+        if self.session is not None:
+            self.session.discard()
+        if self.first is not None:
+            self.first.cancel()
+            await asyncio.gather(self.first, return_exceptions=True)
+            # The first chunk may already be buffered. Close the HTTP stream now.
+            await self.chunks.aclose()
+            self.first = None
+
+    async def confirmed_chunks(self):
+        yield await self.first
+        async for chunk in self.chunks:
+            yield chunk
 
 
 class State(enum.Enum):
@@ -66,6 +109,13 @@ class Orchestrator:
         self._vad = vad
         self._stt = stt
         self._chat = chat
+        self._direct = (
+            DeepSeekChat(config)
+            if config.deepseek_direct_chat
+            and config.openclaw_streaming
+            and audio is not None
+            else None
+        )
         self._tts = tts
         self._music = music if "music" in config.enabled_modules else None
         self._display = display
@@ -207,14 +257,23 @@ class Orchestrator:
                         self._show_phase("error")
                         await asyncio.sleep(self._config.error_retry_delay_s)
         finally:
+            if self._direct is not None:
+                await self._direct.close()
             self._audio.stop()
             stop_tts = getattr(self._tts, "stop", None)
             if stop_tts:
                 stop_tts()
 
     async def _handle_turn(self, active, active_until, continuous, turn) -> float:
+        async with AsyncExitStack() as pending:
+            return await self._process_turn(
+                active, active_until, continuous, turn, pending
+            )
+
+    async def _process_turn(self, active, active_until, continuous, turn, pending):
         loop = asyncio.get_running_loop()
         self._interrupted_reply = False
+        early = None
         timeout = self._config.conversation_timeout_s
         if active and not continuous:
             timeout = max(0.001, active_until - loop.time())
@@ -226,8 +285,21 @@ class Orchestrator:
             active = True  # The interruption has already passed activation.
         else:
             generation = self._mic_generation
+            if (
+                active
+                and self._config.vad_early_reply
+                and self._config.vad_adaptive_pause
+                and self._config.stt_provider == "tinyasr"
+                and (self._direct is not None or self._streaming_allowed())
+                and not self._music_requires_address()
+            ):
+                early = _EarlyReply()
+                pending.push_async_callback(early.close)
             transcript = await self._capture_from_microphone(
-                self._listen_and_transcribe, timeout_s=timeout, active=active
+                self._listen_and_transcribe,
+                timeout_s=timeout,
+                active=active,
+                early=early,
             )
             if generation != self._mic_generation:
                 turn.result = "muted"
@@ -336,7 +408,12 @@ class Orchestrator:
             return loop.time() + self._config.conversation_timeout_s
         if not name_only:
             self._remember_conversation_language(transcript)
-        await self._think_and_speak(transcript)
+        if early is not None and early.matches(transcript):
+            await self._think_and_speak(transcript, early=early)
+        else:
+            if early is not None:
+                await early.close()
+            await self._think_and_speak(transcript)
         turn.result = "interrupted" if self._interrupted_reply else "reply"
         return (
             loop.time() + self._config.conversation_timeout_s
@@ -542,12 +619,14 @@ class Orchestrator:
         return nullcontext()
 
     async def _listen_and_transcribe(
-        self, timeout_s: float | None = None, *, active: bool = False
+        self, timeout_s: float | None = None, *, active: bool = False, early=None
     ) -> str | None:
         async with AsyncExitStack() as pending:
-            return await self._capture_and_transcribe(timeout_s, active, pending)
+            return await self._capture_and_transcribe(timeout_s, active, pending, early)
 
-    async def _capture_and_transcribe(self, timeout_s, active, pending) -> str | None:
+    async def _capture_and_transcribe(
+        self, timeout_s, active, pending, early
+    ) -> str | None:
         self._transition(State.LISTENING)
         adaptive_pause = (
             self._config.vad_adaptive_pause
@@ -593,6 +672,29 @@ class Orchestrator:
         async def transcribe_preview(parts):
             with stage_timer("stt_preview", provider=self._config.stt_provider):
                 return await transcribe(parts)
+
+        async def prepare_reply(capture, draft):
+            with stage_timer("stt_preview", provider="tinyasr"):
+                text = (await capture.finish()).strip()
+            if not text or self.command(text) or self._name_only(text):
+                return text
+            if self._wakeword and self._wakeword.extract(text) is not None:
+                return text
+            if self._music is not None and parse_music_command(text):
+                return text
+            _, messages, direct = self._model_input(text)
+            if not direct:
+                if not self._streaming_allowed():
+                    return text
+                draft.session = self._chat.new_draft()
+            draft.start(
+                text,
+                self._model_chunks(
+                    messages, stream=True, draft=draft.session, direct=direct
+                ),
+            )
+            log_timing("early_reply_started", 0)
+            return text
 
         async def settle_preview(task):
             if not task.done():
@@ -667,9 +769,27 @@ class Orchestrator:
                         break
                     if event == "speech_pause":
                         preview_requested = self._config.stt_provider == "local"
+                        if (
+                            early is not None
+                            and self._vad.short_pause
+                            and stream is not None
+                        ):
+                            preview = asyncio.create_task(prepare_reply(stream, early))
+                            pending.push_async_callback(settle_preview, preview)
+                            preview_current = True
+                            stream = None
                     elif event == "speech_resume":
                         preview_requested = False
                         preview_current = False
+                        if early is not None and stream is None:
+                            preview.cancel()
+                            preview = None
+                            await early.close()
+                            log_timing("early_reply_cancelled", 0)
+                            stream = await pending.enter_async_context(
+                                self._stt.stream()
+                            )
+                            stream.feed(np.concatenate(chunks).tobytes())
                     if preview_requested and (preview is None or preview.done()):
                         preview = asyncio.create_task(transcribe_preview(tuple(chunks)))
                         pending.push_async_callback(settle_preview, preview)
@@ -720,21 +840,24 @@ class Orchestrator:
                         return text
             return await transcribe(chunks)
 
-    async def _model_chunks(self, messages, *, stream):
+    async def _model_chunks(self, messages, *, stream, draft=None, direct=False):
         started = time.perf_counter()
         provider_wait = 0.0
         chars = 0
         first = True
         with stage_timer(
             "llm",
-            provider="openclaw",
-            model=self._config.chat_model,
+            provider="deepseek" if direct else "openclaw",
+            model=self._direct.model if direct else self._config.chat_model,
         ) as metrics:
-            chunks = (
-                self._chat.chat_stream(messages, stream=True)
-                if stream
-                else self._chat.chat_stream(messages)
-            )
+            if direct:
+                chunks = self._direct.chat_stream(messages)
+            elif draft is not None:
+                chunks = self._chat.chat_stream(messages, stream=True, draft=draft)
+            elif stream:
+                chunks = self._chat.chat_stream(messages, stream=True)
+            else:
+                chunks = self._chat.chat_stream(messages)
             async with aclosing(chunks):
                 try:
                     while True:
@@ -757,51 +880,43 @@ class Orchestrator:
                     metrics["provider_wait_ms"] = round(provider_wait * 1000, 3)
                     metrics["chars"] = chars
 
-    async def _think_and_speak(self, transcript: str) -> None:
-        self._transition(State.THINKING)
-        self._show_phase("thinking", transcript)
-        name_only = (
-            transcript.strip().casefold() == self._config.assistant_name.casefold()
-        )
-        tool_modules = self._config.openclaw_tool_modules
-        # OpenClaw runs search on the server and streams the answer on the same
-        # request. Keep the final-only path for other tool setups without search.
-        stream_reply = (
+    def _streaming_allowed(self):
+        modules = self._config.openclaw_tool_modules
+        return (
             self._config.openclaw_streaming
             and self._audio is not None
-            and not name_only
-            and (not tool_modules or "search" in tool_modules)
+            and (not modules or "search" in modules)
+        )
+
+    def _name_only(self, transcript):
+        return transcript.strip().casefold() == self._config.assistant_name.casefold()
+
+    def _model_input(self, transcript):
+        tool_modules = self._config.openclaw_tool_modules
+        direct = (
+            self._direct is not None
+            and not self._name_only(transcript)
+            and not needs_openclaw(transcript, self._conversation_history)
         )
         reply_language = None
         if self._audio is not None:
-            if not name_only:
+            if not self._name_only(transcript):
                 reply_language = requested_conversation_language(
                     transcript
                 ) or transcript_language(transcript)
             reply_language = reply_language or self._conversation_language
-        if self._config.log_transcripts:
-            log_dialogue(
-                "MODEL_INPUT",
-                text=transcript,
-                input_mode="voice" if self._audio is not None else "text",
-                reply_language=reply_language,
-            )
-        reply_started = time.perf_counter()
         history = (
             self._conversation_history[-2 * (self._config.max_history_turns - 1) :]
             if self._config.max_history_turns > 1
             else []
         )
         user_message = {"role": "user", "content": transcript}
-        if self._files is not None:
-            # The model can ask for notes before this turn has a reply.
-            self._files.record_message(user_message)
         messages = [
             {
                 "role": "system",
                 "content": build_system_prompt(
                     self._config.assistant_name,
-                    agent=True,
+                    agent=not direct,
                     reply_language=reply_language,
                     tool_modules=tool_modules,
                 ),
@@ -823,6 +938,30 @@ class Orchestrator:
                     ),
                 },
             )
+        return reply_language, messages, direct
+
+    async def _think_and_speak(self, transcript: str, *, early=None) -> None:
+        self._transition(State.THINKING)
+        self._show_phase("thinking", transcript)
+        name_only = self._name_only(transcript)
+        reply_language, messages, direct = self._model_input(transcript)
+        stream_reply = direct or (self._streaming_allowed() and not name_only)
+        if self._config.log_transcripts:
+            log_dialogue(
+                "MODEL_INPUT",
+                text=transcript,
+                input_mode="voice" if self._audio is not None else "text",
+                reply_language=reply_language,
+            )
+        reply_started = time.perf_counter()
+        user_message = messages[-1]
+        history = [m for m in messages[:-1] if m["role"] != "system"]
+        if self._files is not None:
+            self._files.record_message(user_message)
+        if early is not None:
+            if early.session is not None:
+                early.session.confirm()
+            log_timing("early_reply_confirmed", 0)
         sentences: asyncio.Queue = asyncio.Queue(maxsize=4)
         response = []
         completed_speech = []
@@ -861,9 +1000,12 @@ class Orchestrator:
 
         async def produce():
             buffer = ""
-            async with aclosing(
-                self._model_chunks(messages, stream=stream_reply)
-            ) as stream:
+            chunks = (
+                early.confirmed_chunks()
+                if early is not None
+                else self._model_chunks(messages, stream=stream_reply, direct=direct)
+            )
+            async with aclosing(chunks) as stream:
                 async for chunk in stream:
                     response.append(chunk)
                     buffer += chunk
@@ -954,5 +1096,7 @@ class Orchestrator:
             ),
         }
         self._conversation_history = [*history, user_message, assistant_message]
+        if direct:
+            self._chat.record_direct_turn()
         if self._files is not None:
             self._files.record_message(assistant_message)

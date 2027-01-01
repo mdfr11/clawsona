@@ -82,6 +82,9 @@ async def _run_voice(config, stt, chat, music, display, files) -> None:
             config.vad_silence_duration_ms,
             config.vad_min_speech_ms,
             config.vad_threshold,
+            short_silence_ms=None
+            if config.vad_early_reply
+            else config.vad_short_silence_ms,
         )
     orch = Orchestrator(
         config,

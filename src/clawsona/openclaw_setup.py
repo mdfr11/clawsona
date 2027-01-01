@@ -65,6 +65,10 @@ def child_env(config):
         "OPENCLAW_GATEWAY_TOKEN": config.openclaw_gateway_token,
         "CLAWSONA_TOOLS_TOKEN": config.clawsona_tools_token,
         "CLAWSONA_OPENCLAW_MODULES": ",".join(config.openclaw_tool_modules),
+        "CLAWSONA_EARLY_REPLY": "1" if config.vad_early_reply else "0",
+        "CLAWSONA_CHAT_SESSION_STATUS": "1"
+        if config.deepseek_chat_session_status
+        else "0",
         "CLAWSONA_VOICE_PROMPT": (
             VOICE_INPUT_INSTRUCTIONS.strip() if config.deepseek_fast_chat else ""
         ),

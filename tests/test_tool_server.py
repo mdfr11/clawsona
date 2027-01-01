@@ -8,7 +8,68 @@ from aiohttp.test_utils import TestServer
 from clawsona.config import Settings
 from clawsona.display import DisplayState
 from clawsona.file_actions import FileActions
+from clawsona.openclaw_client import OpenClawClient
 from clawsona.tool_server import create_tool_app, serve_tools
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+async def test_draft_blocks_file_action_until_confirmed(mocker, tmp_path, confirm):
+    config = Settings(
+        _env_file=None,
+        clawsona_modules=("files",),
+        clawsona_tools_token="test",
+        vad_early_reply=True,
+    )
+    client = OpenClawClient("http://127.0.0.1:1/v1", "test")
+    draft = client.new_draft()
+    target = tmp_path / "test.txt"
+    files = FileActions(tmp_path)
+    reached = asyncio.Event()
+    from clawsona import tool_server
+
+    original = tool_server.draft_approved
+
+    async def wait_for_approval(session_id):
+        reached.set()
+        return await original(session_id)
+
+    mocker.patch.object(tool_server, "draft_approved", wait_for_approval)
+    async with (
+        TestServer(create_tool_app(config, files=files)) as server,
+        aiohttp.ClientSession() as session,
+    ):
+        headers = {"Authorization": "Bearer test", "X-ClawSona-Draft": draft.id}
+        request = asyncio.create_task(
+            session.post(
+                server.make_url("/files"),
+                headers=headers,
+                json={
+                    "action": "create",
+                    "destination": str(tmp_path),
+                    "target": "test.txt",
+                    "content": "test",
+                },
+            )
+        )
+        try:
+            await asyncio.wait_for(reached.wait(), 1)
+            assert not target.exists()
+            if confirm:
+                draft.confirm()
+            else:
+                draft.discard()
+            async with await request as response:
+                if not confirm:
+                    assert response.status == 409
+                    assert not target.exists()
+                else:
+                    assert response.status == 200
+                    assert target.read_text() == "test"
+        finally:
+            draft.discard()
+            if not request.done():
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
 
 
 async def test_selected_tools_block_disabled_routes(mocker):

@@ -30,6 +30,8 @@ class Settings(BaseSettings):
 
     deepseek_api_key: str = Field("", repr=False)
     deepseek_fast_chat: bool = True
+    deepseek_direct_chat: bool = False
+    deepseek_chat_session_status: bool = True
     openclaw_url: str = "http://127.0.0.1:18791/v1"
     openclaw_gateway_token: str = Field("", repr=False)
     openclaw_agent: str = Field("clawsona", pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -101,6 +103,8 @@ class Settings(BaseSettings):
     vad_threshold: float = Field(0.6, gt=0, lt=1)
     vad_silence_duration_ms: int = Field(1800, ge=60, le=5000)
     vad_adaptive_pause: bool = False
+    vad_short_silence_ms: int | None = Field(None, ge=60, le=5000)
+    vad_early_reply: bool = False
     vad_min_speech_ms: int = Field(180, ge=30, le=1000)
     vad_pre_roll_ms: int = Field(1000, ge=200, le=3000)
     conversation_timeout_s: float = Field(120, gt=0)

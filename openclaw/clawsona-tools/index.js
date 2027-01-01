@@ -1,4 +1,4 @@
-import {installDeepSeekVoiceMode} from "./deepseek.js";
+import {installDeepSeekVoiceMode, voiceMode} from "./deepseek.js";
 
 export default function register(api) {
   const config = api.pluginConfig;
@@ -7,23 +7,50 @@ export default function register(api) {
   if (origin.protocol !== "http:" || origin.hostname !== "127.0.0.1") {
     throw new Error("ClawSona tools must use an HTTP loopback address");
   }
-  installDeepSeekVoiceMode(process.env.CLAWSONA_VOICE_PROMPT);
+  const earlyReply = process.env.CLAWSONA_EARLY_REPLY === "1";
+  const voicePrompt = process.env.CLAWSONA_VOICE_PROMPT;
+  const skipSessionStatus = process.env.CLAWSONA_CHAT_SESSION_STATUS === "0";
+  installDeepSeekVoiceMode(voicePrompt,
+    earlyReply ? {origin, token: config.token} : undefined, skipSessionStatus);
+  const chatRuns = new Set();
+  if (skipSessionStatus && voicePrompt) {
+    // The model can still emit a tool name that was absent from its tool list.
+    api.on("llm_input", ({runId, model, systemPrompt, historyMessages, prompt}) => {
+      if (!runId || model !== "deepseek-flash") return;
+      if (voiceMode(systemPrompt, historyMessages, prompt, voicePrompt) !== "chat") return;
+      chatRuns.add(runId);
+      setTimeout(() => chatRuns.delete(runId), 180000).unref();
+    });
+  }
   const toolNames = new Set();
   const gatewayRuns = new Map();
-  api.on("before_tool_call", ({toolName, toolCallId, runId}) => {
+  api.on("before_tool_call", ({toolName, toolCallId, runId}, context) => {
+    if (chatRuns.has(runId)) {
+      if (toolName === "session_status") {
+        return {block: true, blockReason: "Answer without session_status for this turn."};
+      }
+      // The next model request will be a tool continuation.
+      chatRuns.delete(runId);
+    }
+    if (earlyReply && toolNames.has(toolName) && (!context?.sessionKey || !toolCallId || !runId)) {
+      return {block: true, blockReason: "Missing session or tool call identity"};
+    }
     if (toolNames.has(toolName) && toolCallId && runId) {
+      const draft = context?.sessionKey?.match(/(?:^|:)(clawsona-draft:[a-f0-9]{32})$/)?.[1];
       // OpenClaw validates tool arguments again after the hook.
-      gatewayRuns.set(toolCallId, runId);
+      const call = {runId, draft};
+      gatewayRuns.set(toolCallId, call);
       setTimeout(() => {
-        if (gatewayRuns.get(toolCallId) === runId) gatewayRuns.delete(toolCallId);
+        if (gatewayRuns.get(toolCallId) === call) gatewayRuns.delete(toolCallId);
       }, 120000).unref();
     }
   });
-  const invoke = async (operation, toolCall, gatewayRun, parameters) => {
+  const invoke = async (operation, toolCall, call, parameters) => {
     try {
       const headers = {"Content-Type": "application/json", "Authorization": `Bearer ${config.token}`};
       if (toolCall) headers["X-ClawSona-Tool-Call"] = toolCall;
-      if (gatewayRun) headers["X-ClawSona-Gateway-Run"] = gatewayRun;
+      if (call?.runId) headers["X-ClawSona-Gateway-Run"] = call.runId;
+      if (call?.draft) headers["X-ClawSona-Draft"] = call.draft;
       const response = await fetch(new URL(`/${operation}`, origin), {
         method: "POST",
         headers,
@@ -43,9 +70,12 @@ export default function register(api) {
       name, description,
       parameters: {type: "object", properties, required, additionalProperties: false},
       async execute(id, parameters) {
-        const gatewayRun = gatewayRuns.get(id);
+        const call = gatewayRuns.get(id);
         gatewayRuns.delete(id);
-        return invoke(operation, id, gatewayRun, parameters);
+        if (earlyReply && !call) {
+          return {content: [{type: "text", text: "Не удалось подтвердить вызов инструмента."}], isError: true};
+        }
+        return invoke(operation, id, call, parameters);
       },
     }, {optional: true});
   };
