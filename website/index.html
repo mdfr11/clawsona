@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <meta
       name="description"
-      content="Give your OpenClaw a voice. ClawSona brings local speech, a configurable identity and natural follow-up conversation to your mini-PC."
+      content="Talk to OpenClaw in English or Russian. ClawSona supports local recognition with TinyASR or Whisper, spoken replies as sentences arrive and voice interruption."
     />
     <meta name="theme-color" content="#f5f7f8" />
     <meta
@@ -14,15 +14,15 @@
     />
     <meta
       property="og:description"
-      content="Local speech. Your chosen name. An OpenClaw brain. An open-source voice companion for conversation and language practice."
+      content="ClawSona can start speaking while OpenClaw is still writing its reply. Say “Stop” to interrupt and ask your next question."
     />
     <meta property="og:type" content="website" />
     <meta property="og:image" content="assets/social-card.png" />
     <meta name="twitter:card" content="summary_large_image" />
     <title>ClawSona — Give your OpenClaw a voice.</title>
     <link rel="icon" type="image/svg+xml" href="assets/mark.svg" />
-    <link rel="stylesheet" href="styles.css" />
-    <script defer src="app.js"></script>
+    <link rel="stylesheet" href="styles.css?v=voice" />
+    <script defer src="app.js?v=voice"></script>
   </head>
   <body>
     <a class="skip" href="#main" data-i18n="skip">Skip to content</a>
@@ -37,6 +37,7 @@
       >
       <nav aria-label="Main navigation">
         <a href="#conversation" data-i18n="nav_demo">The conversation</a>
+        <a href="#local-display" data-i18n="nav_display">Local display</a>
         <a href="#how-it-works" data-i18n="nav_how">Under the hood</a>
         <button class="language" id="language" aria-label="Switch to Russian">
           EN <span>/ RU</span>
@@ -58,8 +59,8 @@
             Give your<br />OpenClaw<br /><em>a voice.</em>
           </h1>
           <p class="lead" data-i18n="hero_description">
-            A little computer. A familiar voice. A companion to talk things
-            through, learn with, and put your OpenClaw tools to use.
+            Talk to OpenClaw in English or Russian. In voice mode, ClawSona
+            can start speaking while OpenClaw is still writing its reply.
           </p>
           <div class="hero-actions">
             <a class="button dark" href="#start" data-i18n="get_started"
@@ -69,7 +70,7 @@
             >
           </div>
           <p class="hero-note" data-i18n="hero_note">
-            Local speech · Russian & English · Your choice of name
+            Local speech recognition · Your choice of name and voice
           </p>
         </div>
         <div
@@ -110,27 +111,30 @@
         <div>
           <span class="feature-icon" aria-hidden="true">◉</span>
           <div>
-            <strong data-i18n="principle_1">Speech stays close to home.</strong>
+            <strong data-i18n="principle_1">TinyASR listens as you speak</strong>
             <p data-i18n="principle_1_text">
-              Whisper listens locally. Piper speaks locally.
+              TinyASR transcribes English or Russian on your device while
+              the microphone is still recording.
             </p>
           </div>
         </div>
         <div>
           <span class="feature-icon" aria-hidden="true">✳</span>
           <div>
-            <strong data-i18n="principle_2">OpenClaw does the thinking.</strong>
+            <strong data-i18n="principle_2">Hear the first sentence sooner</strong>
             <p data-i18n="principle_2_text">
-              One agent for context, the model and tools.
+              With tool modules off, ClawSona reads each sentence aloud as
+              OpenClaw sends it.
             </p>
           </div>
         </div>
         <div>
           <span class="feature-icon" aria-hidden="true">≈</span>
           <div>
-            <strong data-i18n="principle_3">Make the voice your own.</strong>
+            <strong data-i18n="principle_3">Say “Stop” to interrupt</strong>
             <p data-i18n="principle_3_text">
-              Your name. Your voice. Your pace.
+              ClawSona stops speaking and listens for your next question.
+              You can skip the name.
             </p>
           </div>
         </div>
@@ -201,7 +205,19 @@
               data-scenario="music"
               data-i18n="tab_music"
             >
-              Music &amp; more
+              Music
+            </button>
+            <button
+              id="tab-files"
+              class="scenario"
+              role="tab"
+              aria-selected="false"
+              aria-controls="dialogue"
+              tabindex="-1"
+              data-scenario="files"
+              data-i18n="tab_files"
+            >
+              Save notes
             </button>
           </div>
           <div
@@ -242,6 +258,37 @@
         </div>
       </section>
 
+      <section
+        id="local-display"
+        class="device-section section wrap"
+        aria-labelledby="display-title"
+      >
+        <div class="section-intro">
+          <h2 id="display-title" data-i18n="display_title">
+            A screen for your mini‑PC.
+          </h2>
+          <p data-i18n="display_description">
+            See when ClawSona is listening, thinking or speaking. Stop a reply
+            with Interrupt, control music or open a saved note from the display.
+          </p>
+          <p class="display-start" data-i18n-html="display_start">
+            Run <code>uv run clawsona --display</code> and open the address it prints.
+          </p>
+        </div>
+        <figure class="device-preview">
+          <img
+            src="assets/display-preview.png"
+            alt=""
+            width="1240"
+            height="720"
+            loading="lazy"
+          />
+          <figcaption data-i18n="display_caption">
+            Local ClawSona display with a conversation note and the Interrupt button. Sample text.
+          </figcaption>
+        </figure>
+      </section>
+
       <section id="how-it-works" class="how-section">
         <div class="wrap">
           <div class="how-heading">
@@ -265,9 +312,10 @@
                 >ON YOUR DEVICE</span
               ><strong data-i18n="pipeline_1">Your voice</strong>
               <p data-i18n="pipeline_1_text">
-                Silero detects speech.<br />Whisper turns it into text.
+                Silero detects speech. Whisper is the default. TinyASR can
+                transcribe while you speak.
               </p>
-              <span class="pipeline-detail">Silero VAD · faster-whisper</span>
+              <span class="pipeline-detail">Silero VAD · Whisper · TinyASR</span>
             </div>
             <span class="connector" aria-hidden="true">→</span>
             <div class="pipeline-step agent">
@@ -275,7 +323,8 @@
                 >THE AGENT</span
               ><strong>OpenClaw</strong>
               <p data-i18n="pipeline_2_text">
-                Context, model requests<br />and bounded tool calls.
+                OpenClaw keeps track of the conversation. With tools off, it
+                streams the reply text over SSE.
               </p>
               <span class="pipeline-detail" data-i18n="pipeline_model"
                 >Default model: DeepSeek API</span
@@ -287,7 +336,8 @@
                 >BACK TO YOUR SPEAKER</span
               ><strong data-i18n="pipeline_3">A spoken reply</strong>
               <p data-i18n="pipeline_3_text">
-                Local bilingual Piper.<br />Or optional ElevenLabs.
+                ClawSona sends each complete sentence to Piper or ElevenLabs
+                for speech synthesis.
               </p>
               <span class="pipeline-detail">Piper · ElevenLabs</span>
             </div>
@@ -384,6 +434,32 @@ ASSISTANT_ALIASES=Mira</code></pre>
           </details>
           <details>
             <summary>
+              <span data-i18n="setup_voice">Try TinyASR and streaming replies</span
+              ><span class="step-state">.ENV</span>
+            </summary>
+            <div class="step-content">
+              <p data-i18n="setup_voice_note">
+                For TinyASR, use Python 3.12 or 3.13 on an Apple silicon Mac
+                with macOS 14 or later, or on Linux x86-64.
+              </p>
+              <p data-i18n="setup_voice_mode">
+                Set these values in .env before running setup. This example
+                uses English and keeps the local display on. It turns off
+                search and other tools so replies can stream.
+              </p>
+              <div class="code-block light">
+                <button class="copy" data-copy="voice-settings" data-i18n="copy">
+                  Copy
+                </button>
+                <pre><code id="voice-settings" data-i18n="voice_settings">STT_PROVIDER=tinyasr
+STT_LANGUAGE=en
+CLAWSONA_MODULES=display
+OPENCLAW_STREAMING=true</code></pre>
+              </div>
+            </div>
+          </details>
+          <details>
+            <summary>
               <span data-i18n="setup_3">Prepare models. Start talking.</span
               ><span class="step-state" data-i18n="setup_run">RUN</span>
             </summary>
@@ -423,8 +499,8 @@ uv run clawsona</code></pre>
           <details>
             <summary data-i18n="faq_1_q">Does everything run offline?</summary>
             <p data-i18n="faq_1_a">
-              Whisper and Piper run locally after downloading the models. The
-              default DeepSeek model and web search require internet.
+              Whisper, TinyASR and Piper run locally after you download the
+              models. The default DeepSeek model and web search require internet.
             </p>
           </details>
           <details>
@@ -432,11 +508,26 @@ uv run clawsona</code></pre>
               Can I interrupt it while it speaks?
             </summary>
             <p data-i18n="faq_2_a">
-              Yes. Address the configured name during a reply and continue your
-              question. Playback stops after recognition confirms the address.
-              Headphones also support interruption by any phrase. Full acoustic
-              echo cancellation is not implemented; loud speakers and overlapping
-              voices can interfere with recognition.
+              Say “Stop” without repeating the name. ClawSona filters playback
+              from the microphone and checks the words it is saying. If the
+              reply itself contains “stop”, try “Wait” or click Interrupt on
+              the local display. Background noise can make commands harder to hear.
+            </p>
+            <p data-i18n="faq_stop_ru">
+              With TinyASR set to Russian, a local detector also listens for
+              “Стоп”. It can stop playback before the transcript is ready.
+            </p>
+          </details>
+          <details>
+            <summary data-i18n="faq_stream_q">
+              Why does ClawSona sometimes wait for the full reply?
+            </summary>
+            <p data-i18n-html="faq_stream_a">
+              Search is on by default. When search, files, music or Gmail is
+              enabled, ClawSona waits for the full reply. For streaming speech,
+              set <code>CLAWSONA_MODULES=display</code> to keep the screen or
+              <code>CLAWSONA_MODULES=</code> for voice only. Restart ClawSona
+              after changing the setting.
             </p>
           </details>
           <details>
@@ -454,9 +545,11 @@ uv run clawsona</code></pre>
             <summary data-i18n="faq_4_q">
               What about music and other actions?
             </summary>
-            <p data-i18n="faq_4_a">
-              OpenClaw searches the web and works with files through ClawSona.
-              Yandex Music is experimental and disabled by default.
+            <p data-i18n-html="faq_4_a">
+              Search is enabled by default. Add <code>files</code> to
+              <code>CLAWSONA_MODULES</code> to let OpenClaw read, create and
+              summarize local files. Enable the experimental Yandex Music
+              integration separately.
             </p>
           </details>
           <details>

@@ -420,7 +420,8 @@ h1 em {
 .section {
   padding-block: 116px;
 }
-.conversation {
+.conversation,
+.device-section {
   display: grid;
   grid-template-columns: 0.85fr 1.15fr;
   gap: 90px;
@@ -440,6 +441,26 @@ h2 {
   line-height: 1.85;
   margin: 0;
   max-width: 420px;
+}
+.device-section .section-intro .display-start {
+  margin-top: 16px;
+}
+.device-preview {
+  min-width: 0;
+  margin: 0;
+}
+.device-preview img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+}
+.device-preview figcaption {
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  line-height: 1.5;
 }
 .scenario-tabs {
   display: flex;
@@ -918,6 +939,7 @@ details[open] > summary:before {
     right: -4px;
   }
   .conversation,
+  .device-section,
   .start,
   .faq {
     gap: 50px;
@@ -970,7 +992,7 @@ details[open] > summary:before {
     padding: 4px 5px;
   }
   .hero {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 38px;
     padding-block: 28px 60px;
     min-height: 0;
@@ -979,7 +1001,7 @@ details[open] > summary:before {
     max-width: 540px;
   }
   .hero-copy h1 {
-    font-size: clamp(4.4rem, 13.5vw, 6.6rem);
+    font-size: clamp(min(4.4rem, 18vw), 13.5vw, 6.6rem);
     letter-spacing: -0.065em;
     line-height: 1.01;
     margin-bottom: 23px;
@@ -1012,7 +1034,7 @@ details[open] > summary:before {
   }
   .voice-disc {
     width: 320px;
-    height: 320px;
+    height: auto;
   }
   .voice-bars {
     transform: scale(0.92);
@@ -1053,6 +1075,7 @@ details[open] > summary:before {
     padding-block: 64px;
   }
   .conversation,
+  .device-section,
   .start,
   .faq {
     grid-template-columns: 1fr;
@@ -1270,11 +1293,12 @@ html[lang="ru"] .hero-copy h1 {
 
 .scenario-tabs {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   width: 100%;
 }
 .scenario {
   padding-inline: 9px;
+  white-space: normal;
 }
 .scenario-note {
   font-size: 0.875rem;
@@ -1287,6 +1311,9 @@ html[lang="ru"] .hero-copy h1 {
 }
 @media (max-width: 900px) {
   .scenario-tabs {
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .scenario:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
   }
 }

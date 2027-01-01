@@ -3,7 +3,7 @@ import unicodedata
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from clawsona.modules import OPENCLAW_TOOLS, ModuleName
@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     openclaw_gateway_token: str = Field("", repr=False)
     openclaw_agent: str = Field("clawsona", pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
     openclaw_profile: str = Field("clawsona", pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    openclaw_streaming: bool = True
     clawsona_tools_token: str = Field("", repr=False)
     clawsona_tools_port: int = Field(18792, ge=1024, le=65535)
     clawsona_modules: Annotated[tuple[ModuleName, ...] | None, NoDecode] = None
@@ -52,7 +53,7 @@ class Settings(BaseSettings):
     llm_max_tokens: int = Field(384, ge=32, le=4096)
     max_history_turns: int = Field(12, ge=1, le=100)
 
-    stt_provider: Literal["local", "deepgram"] = "local"
+    stt_provider: Literal["local", "tinyasr", "deepgram"] = "local"
     tts_provider: Literal["piper", "elevenlabs", "edge"] = "piper"
     elevenlabs_api_key: str = Field("", repr=False)
     elevenlabs_voice_id: str = Field("", pattern=r"^[A-Za-z0-9_-]*$")
@@ -96,6 +97,7 @@ class Settings(BaseSettings):
     output_device: int | str | None = None
     vad_threshold: float = Field(0.6, gt=0, lt=1)
     vad_silence_duration_ms: int = Field(1800, ge=60, le=5000)
+    vad_adaptive_pause: bool = False
     vad_min_speech_ms: int = Field(180, ge=30, le=1000)
     vad_pre_roll_ms: int = Field(1000, ge=200, le=3000)
     conversation_timeout_s: float = Field(120, gt=0)
@@ -118,6 +120,12 @@ class Settings(BaseSettings):
     file_export_dir: Path = Field(
         default_factory=lambda: Path.home() / "Documents" / "ClawSona"
     )
+
+    @model_validator(mode="after")
+    def check_stt_language(self):
+        if self.stt_provider == "tinyasr" and self.stt_language == "auto":
+            raise ValueError("Для TinyASR задайте STT_LANGUAGE=ru или STT_LANGUAGE=en")
+        return self
 
     @field_validator("clawsona_modules", mode="before")
     @classmethod

@@ -9,10 +9,19 @@ audio, activation, transcription, playback and the local tool HTTP server.
 1. `audio_io.py` captures mono PCM int16 at 16 kHz. `vad.py` uses the local
    Silero ONNX model shipped with faster-whisper to detect speech boundaries.
 2. `orchestrator.py` retains pre-roll and records until the configured silence
-   interval or utterance limit. It closes the microphone before processing.
-3. `local_speech.py` transcribes through faster-whisper. Confidence, no-speech
-   and repetition checks reject uncertain results. The language detector uses
-   the speech span. Decoding still uses the full recording. In auto mode,
+   interval or utterance limit. It closes the microphone before handing off the text.
+   The optional adaptive mode starts Whisper recognition during a follow-up pause.
+   For long follow-ups, ClawSona starts recognition at the base silence interval
+   and continues recording. If speech resumes, ClawSona can start recognition
+   again at the next pause.
+3. TinyASR (`tinyasr_stt.py`) starts at confirmed speech onset, includes the
+   pre-roll and decodes on one worker thread as microphone frames arrive.
+   It collects committed words through the final endpoint. An empty result for
+   short, confirmed speech gets one slower retry. Interruption checks use the
+   same model on a bounded PCM buffer. Whisper recognition uses faster-whisper
+   (`local_speech.py`) or the optional whisper.cpp server (`whisper_cpp.py`). Confidence, no-speech
+   and repetition checks reject uncertain results. For faster-whisper, language
+   detection uses the speech span and decoding uses the full recording. In auto mode,
    an active conversation can favor Russian or English when the scores are
    close. Only accepted questions update the preference. It clears when the
    conversation ends.
@@ -32,15 +41,22 @@ audio, activation, transcription, playback and the local tool HTTP server.
 5. `openclaw_client.py` sends requests to OpenClaw. It reuses the conversation
    session and sends only the latest user message with system instructions.
    `prompts.py` supplies the configured identity and voice-dialogue instructions.
-6. The final OpenClaw reply is spoken through local bilingual Piper or
-   `elevenlabs_tts.py`. ElevenLabs can preconnect while the model thinks; no text
-   is sent for synthesis until a reply is available. An optional Piper fallback
-   handles failures before playback.
+6. Voice sessions without ClawSona tool modules receive text over SSE. ClawSona
+   sends each complete sentence to synthesis as the rest of the response arrives.
+   Sessions with tool modules wait for the final reply before speaking.
+   Local bilingual Piper or `elevenlabs_tts.py` synthesizes the speech. ElevenLabs
+   can preconnect while the model thinks. An optional Piper fallback handles
+   ElevenLabs failures before playback.
 7. `barge_in.py` monitors the microphone only after speech starts. The default
    name mode uses the rendered voice PCM to suppress correlated audio from the
    microphone before VAD and STT. Playback samples and capture times stay in
-   memory. The listener checks the configured name and aliases and rejects
-   transcripts that match the reply.
+   memory. The listener checks for the configured name, aliases and short stop
+   commands. It compares recognized text with the current and recent playback clips.
+   For Russian TinyASR, a local classifier (`stop_word.py`, `stop_ru.npz`)
+   also checks short speech segments after a 160 ms gap. It can stop playback
+   before the transcript is ready. Both paths use the same text echo guard.
+   The PCM filter checks the direct path and a reflection during Speex startup.
+   Two consistent matches are required before reusing those estimates.
    Headphone-only speech mode confirms on VAD instead. On confirmation the
    orchestrator cancels and joins the reply task (producer and TTS), keeps the
    music speech guard active, and finishes recording the new phrase without
@@ -53,7 +69,16 @@ audio, activation, transcription, playback and the local tool HTTP server.
 
 After playback, the follow-up window opens. Rejected noise does not extend it.
 A goodbye closes the window; a new-conversation command resets the agent
-session identifier. Resetting a conversation does not delete saved logs/sessions.
+session identifier, the notes context and the display's file preview. Saved files,
+logs and OpenClaw sessions remain on disk.
+
+## Local display
+
+`display.py` serves the UI and streams snapshots over server-sent events on
+loopback. The orchestrator provides voice states and captions. The music and file
+modules provide track metadata and file previews. The browser sends controls to
+the same origin. It can mute the microphone, stop the current reply, control
+music, and open or hide the current file result.
 
 ## OpenClaw integration
 
@@ -93,11 +118,14 @@ as successful actions. The managed profile allows session status and tools for
 the selected modules. At startup, ClawSona refreshes its tool entries in the
 allowlist and passes the selection to the plugin. The tool server independently
 checks the same selection before handling requests.
-OpenClaw selects file actions from the request and conversation context.
+Add `files` to the module list to enable file actions. OpenClaw selects them from
+the request and conversation context.
 Its `clawsona_files` tool sends typed actions to the local tool server.
 ClawSona reads UTF-8 text, finds and opens files, lists folders, and creates new files.
 The display shows file results. A separate agent with all tools disabled
-summarizes files and conversations in fresh sessions.
+summarizes files and conversations in fresh sessions. The notes history already
+includes the current user message when OpenClaw requests a summary. The file
+server uses a 115-second deadline, shorter than the plugin's 120-second timeout.
 
 ## Configuration, models and observability
 

@@ -1,12 +1,15 @@
 import asyncio
 import threading
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from faster_whisper import WhisperModel
 
 from clawsona.local_speech import LocalSTT, PiperTTS
 from clawsona.timing import trace_turn
+from clawsona.whisper_encoder import SharedEncoderWhisper
 
 
 def segment(text="Привет", **overrides):
@@ -16,10 +19,16 @@ def segment(text="Привет", **overrides):
     )
 
 
+@dataclass
+class DecoderOptions:
+    initial_prompt: str | None = None
+
+
 @pytest.fixture
 def local_stt(tmp_path, mocker):
     (tmp_path / "model.bin").write_bytes(b"placeholder")
-    model_class = mocker.patch("faster_whisper.WhisperModel")
+    model_class = mocker.patch("clawsona.whisper_encoder.SharedEncoderWhisper")
+    model_class.return_value.model.is_multilingual = False
     model_class.return_value.detect_language.return_value = (
         "ru",
         0.98,
@@ -46,9 +55,9 @@ async def test_whisper_receives_correct_audio_format_and_offline_settings(local_
         == "Привет мир"
     )
     # Inspect the constructor without loading a model or using the network.
-    from faster_whisper import WhisperModel
+    from clawsona.whisper_encoder import SharedEncoderWhisper
 
-    kwargs = WhisperModel.call_args.kwargs
+    kwargs = SharedEncoderWhisper.call_args.kwargs
     assert kwargs["local_files_only"] is True
     assert kwargs["compute_type"] == "int8"
     assert kwargs["cpu_threads"] == 2
@@ -186,12 +195,70 @@ async def test_auto_language_uses_preference_only_on_ambiguous_audio(
     assert local_stt.last_confident_language == confident
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_multilingual_whisper_reuses_encoding_for_language_and_decoder(
+    local_stt, mocker, fallback
+):
+    whisper = object.__new__(SharedEncoderWhisper)
+    local_stt._model = whisper
+    local_stt._speech_timestamps.side_effect = None
+    local_stt._speech_timestamps.return_value = [{"start": 1, "end": 3}]
+    whisper.feature_extractor = SimpleNamespace(nb_max_frames=3000)
+    whisper.hf_tokenizer = mocker.sentinel.hf_tokenizer
+    probabilities = (
+        [("<|en|>", 0.53), ("<|ru|>", 0.44)]
+        if fallback
+        else [("<|en|>", 0.97), ("<|ru|>", 0.02)]
+    )
+    whisper.model = SimpleNamespace(
+        is_multilingual=True, detect_language=mocker.Mock(return_value=[probabilities])
+    )
+    encoded = mocker.sentinel.encoded_audio
+    whisper.encode = mocker.Mock(return_value=encoded)
+    whisper.detect_language = mocker.Mock(
+        return_value=("en", 0.53, [("en", 0.53), ("ru", 0.44)])
+    )
+    tokenizer = mocker.patch("clawsona.whisper_encoder.Tokenizer")
+    decoder = mocker.patch.object(
+        WhisperModel, "generate_segments", return_value=iter([segment()])
+    )
+    features = np.ones((80, 4), dtype=np.float32)
+
+    def upstream_transcribe(audio, **options):
+        assert options["language"] == "en"
+        np.testing.assert_allclose(audio, np.arange(4) / 32768.0)
+        return whisper.generate_segments(features, None, DecoderOptions(), False), None
+
+    whisper.transcribe = upstream_transcribe
+    audio = np.arange(4, dtype=np.int16).tobytes()
+    assert await local_stt.transcribe_buffer(audio, preferred_language="ru") == "Привет"
+
+    whisper.encode.assert_called_once()
+    whisper.model.detect_language.assert_called_once_with(encoded)
+    assert decoder.call_args.args[-1] is encoded
+    assert decoder.call_args.args[2].initial_prompt == (
+        "Мира." if fallback else "Mira."
+    )
+    assert tokenizer.call_args.kwargs["language"] == ("ru" if fallback else "en")
+    assert local_stt.last_language == ("ru" if fallback else "en")
+    if fallback:
+        np.testing.assert_allclose(
+            whisper.detect_language.call_args.kwargs["audio"], np.arange(1, 3) / 32768.0
+        )
+        assert local_stt.last_confident_language is None
+    else:
+        whisper.detect_language.assert_not_called()
+        assert local_stt.last_confident_language == "en"
+
+
 @pytest.mark.parametrize("language,expected_prompt", [("ru", "Мира."), ("en", "Mira.")])
 @pytest.mark.asyncio
 async def test_custom_identity_reaches_language_specific_asr_prompt(
     local_stt, tmp_path, mocker, language, expected_prompt
 ):
-    mocker.patch("faster_whisper.WhisperModel", return_value=local_stt._model)
+    mocker.patch(
+        "clawsona.whisper_encoder.SharedEncoderWhisper", return_value=local_stt._model
+    )
     stt = LocalSTT(tmp_path, wake_word="Мира", name_aliases=["Mira"], language=language)
     await stt.transcribe_buffer(np.zeros(16000, dtype=np.int16).tobytes())
     assert stt._model.transcribe.call_args.kwargs["initial_prompt"] == expected_prompt
@@ -406,11 +473,11 @@ def test_missing_local_models_have_actionable_errors(tmp_path):
         PiperTTS(tmp_path / "missing.onnx")
 
 
-def test_installed_audio_decoder_is_compatible_with_whisper():
+def test_piper_wav_decoder_produces_mono_pcm_for_local_stt():
     import io
     import wave
 
-    from faster_whisper.audio import decode_audio
+    from clawsona.audio_io import decode_wav
 
     output = io.BytesIO()
     with wave.open(output, "wb") as wav:
@@ -419,6 +486,6 @@ def test_installed_audio_decoder_is_compatible_with_whisper():
         wav.setframerate(16000)
         wav.writeframes(np.zeros(1600, dtype=np.int16).tobytes())
     output.seek(0)
-    decoded = decode_audio(output, sampling_rate=16000)
+    decoded = decode_wav(output, sample_rate=16000)
     assert decoded.shape == (1600,)
-    assert decoded.dtype == np.float32
+    assert decoded.dtype == np.int16

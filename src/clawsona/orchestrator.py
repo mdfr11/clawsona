@@ -17,6 +17,7 @@ from clawsona.timing import (
     mark_capture_complete,
     observe_audio_start,
     stage_timer,
+    timing_context,
     trace_turn,
 )
 from clawsona.vad import CHUNK_SIZE, FRAME_MS
@@ -543,8 +544,17 @@ class Orchestrator:
     async def _listen_and_transcribe(
         self, timeout_s: float | None = None, *, active: bool = False
     ) -> str | None:
+        async with AsyncExitStack() as pending:
+            return await self._capture_and_transcribe(timeout_s, active, pending)
+
+    async def _capture_and_transcribe(self, timeout_s, active, pending) -> str | None:
         self._transition(State.LISTENING)
-        self._vad.reset()
+        adaptive_pause = (
+            self._config.vad_adaptive_pause
+            and active
+            and not self._music_requires_address()
+        )
+        self._vad.reset(adaptive_pause=adaptive_pause)
         pre_roll_ms = max(
             self._config.vad_pre_roll_ms, self._config.vad_min_speech_ms + 4 * FRAME_MS
         )
@@ -562,6 +572,33 @@ class Orchestrator:
             self._config.conversation_timeout_s if timeout_s is None else timeout_s
         )
         recorded_samples = 0
+        preview = None
+        preview_current = False
+        preview_requested = False
+        stream = None
+
+        async def transcribe(parts):
+            options = (
+                {"preferred_language": self._conversation_language}
+                if active
+                and self._conversation_language
+                and not self._music_requires_address()
+                else {}
+            )
+            text = await self._stt.transcribe_buffer(
+                np.concatenate(parts).tobytes(), **options
+            )
+            return text.strip()
+
+        async def transcribe_preview(parts):
+            with stage_timer("stt_preview", provider=self._config.stt_provider):
+                return await transcribe(parts)
+
+        async def settle_preview(task):
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
         with stage_timer("capture_total") as metrics:
             try:
                 with stage_timer("audio_open"):
@@ -602,15 +639,23 @@ class Orchestrator:
                         speech_started_at = time.perf_counter()
                         chunks.extend(pre_roll)
                         recorded_samples = len(pre_roll) * CHUNK_SIZE
+                        if self._config.stt_provider == "tinyasr":
+                            stream = await pending.enter_async_context(
+                                self._stt.stream()
+                            )
+                            stream.feed(np.concatenate(chunks).tobytes())
                     else:
                         chunks.append(chunk)
                         recorded_samples += chunk.size
+                        if stream is not None:
+                            stream.feed(chunk.tobytes())
                     if event == "speech_end":
                         metrics["result"] = "speech"
                         end_reason = metrics["end_reason"] = "silence"
-                        end_silence = getattr(self._vad, "last_end_silence_ms", None)
-                        if isinstance(end_silence, (int, float)):
-                            metrics["end_silence_ms"] = end_silence
+                        for field in ("end_silence_ms", "end_silence_target_ms"):
+                            value = getattr(self._vad, f"last_{field}", None)
+                            if isinstance(value, (int, float)):
+                                metrics[field] = value
                         break
                     if (
                         recorded_samples
@@ -620,6 +665,16 @@ class Orchestrator:
                         end_reason = metrics["end_reason"] = "max_length"
                         logger.info("Достигнута максимальная длина реплики")
                         break
+                    if event == "speech_pause":
+                        preview_requested = self._config.stt_provider == "local"
+                    elif event == "speech_resume":
+                        preview_requested = False
+                        preview_current = False
+                    if preview_requested and (preview is None or preview.done()):
+                        preview = asyncio.create_task(transcribe_preview(tuple(chunks)))
+                        pending.push_async_callback(settle_preview, preview)
+                        preview_requested = False
+                        preview_current = True
             finally:
                 with stage_timer("audio_close"):
                     self._audio.stop()
@@ -635,33 +690,37 @@ class Orchestrator:
                         finished - speech_started_at,
                         audio_ms=round(recorded_samples / 16, 1),
                         end_silence_config_ms=self._config.vad_silence_duration_ms,
+                        adaptive_pause=adaptive_pause,
                         preroll_config_ms=self._config.vad_pre_roll_ms,
                         end_reason=end_reason,
-                        **(
-                            {"end_silence_ms": metrics["end_silence_ms"]}
-                            if "end_silence_ms" in metrics
-                            else {}
-                        ),
+                        **{
+                            field: metrics[field]
+                            for field in ("end_silence_ms", "end_silence_target_ms")
+                            if field in metrics
+                        },
                     )
         if not chunks:
             return None
         self._transition(State.TRANSCRIBING)
         if show_capture:
             self._show_phase("transcribing")
-        with stage_timer("stt_total", provider=self._config.stt_provider):
-            options = (
-                {"preferred_language": self._conversation_language}
-                if active
-                and self._conversation_language
-                and not self._music_requires_address()
-                else {}
-            )
-            text = await self._stt.transcribe_buffer(
-                np.concatenate(chunks).tobytes(), **options
-            )
-        return text.strip()
+        with stage_timer("stt_total", provider=self._config.stt_provider) as metrics:
+            if stream is not None:
+                return await stream.finish()
+            if preview is not None:
+                metrics["preview_used"] = False
+                try:
+                    # The local recognizer must finish before it can decode again.
+                    text = await asyncio.shield(preview)
+                except Exception:
+                    logger.debug("Не удалось распознать реплику до конца паузы")
+                else:
+                    if preview_current and end_reason == "silence" and text:
+                        metrics["preview_used"] = True
+                        return text
+            return await transcribe(chunks)
 
-    async def _model_chunks(self, messages):
+    async def _model_chunks(self, messages, *, stream):
         started = time.perf_counter()
         provider_wait = 0.0
         chars = 0
@@ -670,14 +729,18 @@ class Orchestrator:
             "llm",
             provider="openclaw",
             model=self._config.chat_model,
-            response_mode="final",
         ) as metrics:
-            async with aclosing(self._chat.chat_stream(messages)) as stream:
+            chunks = (
+                self._chat.chat_stream(messages, stream=True)
+                if stream
+                else self._chat.chat_stream(messages)
+            )
+            async with aclosing(chunks):
                 try:
                     while True:
                         before = time.perf_counter()
                         try:
-                            chunk = await anext(stream)
+                            chunk = await anext(chunks)
                         except StopAsyncIteration:
                             break
                         finally:
@@ -688,7 +751,6 @@ class Orchestrator:
                             log_timing(
                                 "llm_first_text",
                                 time.perf_counter() - started,
-                                response_mode="final",
                             )
                         yield chunk
                 finally:
@@ -700,6 +762,12 @@ class Orchestrator:
         self._show_phase("thinking", transcript)
         name_only = (
             transcript.strip().casefold() == self._config.assistant_name.casefold()
+        )
+        stream_reply = (
+            self._config.openclaw_streaming
+            and self._audio is not None
+            and not name_only
+            and not self._config.openclaw_tool_modules
         )
         reply_language = None
         if self._audio is not None:
@@ -766,7 +834,7 @@ class Orchestrator:
             and self._mic_enabled.is_set()
         )
         # Send most cloud replies in one call to avoid pauses between sentences.
-        whole_reply = self._config.tts_provider == "elevenlabs"
+        whole_reply = self._config.tts_provider == "elevenlabs" and not stream_reply
 
         async def enqueue(sentence):
             nonlocal first_sentence
@@ -790,7 +858,9 @@ class Orchestrator:
 
         async def produce():
             buffer = ""
-            async with aclosing(self._model_chunks(messages)) as stream:
+            async with aclosing(
+                self._model_chunks(messages, stream=stream_reply)
+            ) as stream:
                 async for chunk in stream:
                     response.append(chunk)
                     buffer += chunk
@@ -863,7 +933,10 @@ class Orchestrator:
                     group.create_task(produce())
                     group.create_task(consume())
 
-        with stage_timer("reply_total"):
+        with (
+            timing_context(response_mode="sse" if stream_reply else "final"),
+            stage_timer("reply_total"),
+        ):
             interrupted = await self._with_barge_in(deliver, spoken_text, speaking)
         if not interrupted:
             self._interruption_context = False

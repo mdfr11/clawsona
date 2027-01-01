@@ -2,8 +2,8 @@
 
 The [ClawSona license](../LICENSE) covers the project's original code. It does
 not replace the licenses of dependencies, model weights, datasets or services.
-Dependencies are installed separately; model files are downloaded by `setup`
-and are not bundled in the source distribution or wheel.
+Dependencies are installed separately. `setup` downloads the speech models.
+The source distribution and wheel include the small Russian stop-word classifier.
 
 ## Main components
 
@@ -11,6 +11,7 @@ and are not bundled in the source distribution or wheel.
 | --- | --- |
 | OpenClaw | [Repository](https://github.com/openclaw/openclaw), MIT |
 | faster-whisper | [Repository](https://github.com/SYSTRAN/faster-whisper), MIT |
+| TinyASR | [Python binding](https://pypi.org/project/tinyasr/0.2.0/) and [engine and models](https://github.com/dkaraush/tinyasr), GPL-3.0-or-later. The binding includes notices for the training data and Silero VAD. |
 | Whisper models | [OpenAI Whisper](https://github.com/openai/whisper), MIT; converted models come from the configured faster-whisper repository |
 | Silero VAD | [Repository](https://github.com/snakers4/silero-vad), MIT; ONNX model provided by faster-whisper |
 | Piper (`piper-tts`) | [OHF-Voice/piper1-gpl](https://github.com/OHF-Voice/piper1-gpl), GPL-3.0-or-later; see [COPYING](https://github.com/OHF-Voice/piper1-gpl/blob/main/COPYING) |
@@ -29,6 +30,24 @@ Music playback uses the separately installed [mpv player](https://mpv.io),
 with its own [license and build notices](https://github.com/mpv-player/mpv/blob/master/Copyright).
 It is not bundled with the Python wheel. The Python client controls only its own
 local mpv process; no additional music-control cloud service is used.
+
+## Russian stop-word classifier
+
+The bundled `stop_ru.npz` contains learned parameters only. Training used
+synthetic Russian examples from Piper voices Denis, Dmitri, Irina and Ruslan,
+with changes in speed, gain, noise and reflections. No user recordings are included.
+
+Additional training examples came from [speech_commands_ru](https://huggingface.co/datasets/gosha222/speech_commands_ru)
+by gosha222 (MIT, synthetic «Стоп») and the Russian portion of
+[Multilingual Speech Commands Dataset](https://huggingface.co/datasets/artur-muratov/multilingual-speech-commands-3lang-raw)
+curated by Artur Muratov ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
+The latter supplied contrasting examples from the `ru/stop` folder. Its speech
+recognizers transcribed the samples as «Стой», so those samples were excluded
+from the «Стоп» accuracy count.
+
+Russian dataset citation — Askat Kuzdeuov and Huseyin Atakan Varol,
+*Multilingual Speech Command Recognition for Voice Controlled Robots and Smart Systems*,
+2025 11th International Conference on Control, Automation and Robotics (ICCAR).
 
 ## Piper voices
 

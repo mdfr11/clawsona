@@ -4,7 +4,7 @@ import asyncio
 
 from clawsona.audio_io import AudioCapture
 from clawsona.config import Settings
-from clawsona.local_speech import create_stt
+from clawsona.local_speech import open_stt
 from clawsona.orchestrator import Orchestrator
 from clawsona.vad import CHUNK_SIZE, VADDetector
 
@@ -15,9 +15,10 @@ async def main():
     vad = VADDetector(
         config.vad_silence_duration_ms, config.vad_min_speech_ms, config.vad_threshold
     )
-    orch = Orchestrator(config, audio, None, vad, create_stt(config), None, None)
-    print("Говорите по-русски. После паузы появится текст.", flush=True)
-    print(f"Распознано: {await orch._listen_and_transcribe()!r}")
+    async with open_stt(config) as stt:
+        orch = Orchestrator(config, audio, None, vad, stt, None, None)
+        print("Говорите по-русски. После паузы появится текст.", flush=True)
+        print(f"Распознано: {await orch._listen_and_transcribe()!r}")
 
 
 if __name__ == "__main__":

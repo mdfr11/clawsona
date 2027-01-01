@@ -33,7 +33,13 @@ def build_site(root: Path, repository_url: str | None = None) -> Path:
         )
     assets = output / "assets"
     assets.mkdir(exist_ok=True)
-    for name in ("mark.svg", "cover.svg", "pipeline.svg", "social-card.png"):
+    for name in (
+        "mark.svg",
+        "cover.svg",
+        "pipeline.svg",
+        "social-card.png",
+        "display-preview.png",
+    ):
         shutil.copy2(root / "docs/assets" / name, assets / name)
     media = output / "media"
     media.mkdir(exist_ok=True)

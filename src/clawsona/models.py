@@ -43,7 +43,12 @@ async def prepare_models(config, only="all") -> None:
             card = config.piper_model_path.parent / f"{voice}.MODEL_CARD"
             print(f"Условия голоса: {card.name}", flush=True)
             await download_file(base.rsplit("/", 1)[0] + "/MODEL_CARD", card)
-    if only in {"all", "stt"} and config.stt_provider == "local":
+    if only in {"all", "stt"} and config.stt_provider == "tinyasr":
+        from clawsona.tinyasr_stt import load_model
+
+        print("Подготовка TinyASR en-ru-uk и Silero VAD", flush=True)
+        await asyncio.to_thread(load_model, config.whisper_cpu_threads, offline=False)
+    elif only in {"all", "stt"} and config.stt_provider == "local":
         if config.whisper_backend == "whisper_cpp":
             await prepare_whisper_cpp(config)
         else:

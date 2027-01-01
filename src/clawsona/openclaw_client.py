@@ -1,3 +1,4 @@
+import json
 import uuid
 from collections.abc import AsyncIterator
 
@@ -7,7 +8,7 @@ from clawsona.timing import correlation_id, stage_timer
 
 
 class OpenClawClient:
-    """One private Gateway session per conversation; only finalized agent replies."""
+    """Keep one private Gateway session per conversation."""
 
     def __init__(
         self, base_url, api_key, agent="clawsona", timeout_s=180, *, notes_agent=None
@@ -23,7 +24,7 @@ class OpenClawClient:
         self._session_id = f"clawsona:{uuid.uuid4()}"
 
     async def chat_stream(
-        self, messages: list[dict], *, notes=False
+        self, messages: list[dict], *, notes=False, stream=False
     ) -> AsyncIterator[str]:
         # Gateway owns tool history. Replaying the complete local history into
         # an existing Gateway session duplicates turns and tool side effects.
@@ -36,7 +37,7 @@ class OpenClawClient:
         payload = {
             "model": self._notes_model if notes else self.model,
             "user": f"clawsona-notes:{uuid.uuid4()}" if notes else self._session_id,
-            "stream": False,
+            "stream": stream and not notes,
             "messages": request_messages,
         }
         try:
@@ -52,6 +53,10 @@ class OpenClawClient:
                             raise RuntimeError(
                                 f"OpenClaw HTTP {response.status}. Проверьте шлюз и clawsona openclaw-setup."
                             )
+                        if payload["stream"]:
+                            async for chunk in self._stream_reply(response, metrics):
+                                yield chunk
+                            return
                         data = await response.json()
                 text = data["choices"][0]["message"].get("content")
                 if run_id := correlation_id(data.get("id")):
@@ -65,6 +70,57 @@ class OpenClawClient:
             ) from exc
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise RuntimeError("Некорректный ответ OpenClaw") from exc
+
+    @staticmethod
+    async def _stream_reply(response, metrics):
+        if response.content_type != "text/event-stream":
+            raise RuntimeError("OpenClaw не открыл поток SSE")
+
+        data_lines = []
+        has_text = False
+        async for raw_line in response.content:
+            line = raw_line.rstrip(b"\r\n")
+            if line.startswith(b"data:"):
+                data_lines.append(line[5:].removeprefix(b" "))
+            if line or not data_lines:
+                continue
+
+            data = b"\n".join(data_lines)
+            data_lines.clear()
+            if data == b"[DONE]":
+                if not has_text:
+                    raise RuntimeError("OpenClaw вернул пустой поток")
+                return
+
+            event = json.loads(data)
+            if not isinstance(event, dict):
+                raise ValueError("Ожидался объект SSE")
+            if event.get("error") is not None:
+                raise RuntimeError("OpenClaw завершил поток с ошибкой")
+            if "gateway_run" not in metrics and (
+                run_id := correlation_id(event.get("id"))
+            ):
+                metrics["gateway_run"] = run_id
+            for choice in event.get("choices", []):
+                delta = choice["delta"]
+                if not isinstance(delta, dict):
+                    raise ValueError("Ожидался объект delta")
+                text = delta.get("content")
+                if text is None:
+                    continue
+                if not isinstance(text, str):
+                    raise ValueError("Ожидался текст SSE")
+                # Older Gateways can report an internal failure as a text chunk.
+                if (
+                    text == "Error: internal error"
+                    and choice.get("finish_reason") == "stop"
+                ):
+                    raise RuntimeError("OpenClaw завершил поток с ошибкой")
+                has_text = has_text or bool(text.strip())
+                if text:
+                    yield text
+
+        raise RuntimeError("Поток OpenClaw оборвался до завершения ответа")
 
 
 def create_chat_client(config) -> OpenClawClient:

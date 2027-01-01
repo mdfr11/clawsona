@@ -7,8 +7,9 @@ Original, editable SVG artwork created for ClawSona:
 - `pipeline.svg`: the voice/agent/playback diagram, 1200 × 210.
 - `social-card.svg` / `.png`: a 1200 × 630 social preview. Upload the PNG in the
   public repository's social preview settings when the repository exists.
+- `display-preview.png`: a screenshot of the local display with sample text.
 
-The PNGs are deterministic SVG renders made with CairoSVG. No stock photography,
-external fonts or third-party logos are embedded. Artwork is provided under the
+The cover and social card PNGs are SVG renders made with CairoSVG. No stock
+photography, external fonts or third-party logos are embedded. Artwork is provided under the
 project's GPL-3.0-or-later license; the OpenClaw name refers to the independent
 upstream project, not an affiliation or endorsement.

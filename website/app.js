@@ -4,25 +4,29 @@ const translations = {
   ru: {
     skip: "К содержимому",
     nav_demo: "Разговор",
+    nav_display: "Экран",
     nav_how: "Как устроено",
     get_started: "Начать",
     eyebrow: "ОТКРЫТЫЙ КОД · НА ОСНОВЕ OPENCLAW",
     hero_title: "Дай своему<br>OpenClaw<br><em>голос.</em>",
     hero_description:
-      "Маленький компьютер. Знакомый голос. Собеседник, с которым можно подумать вслух, научиться новому и пользоваться инструментами OpenClaw.",
+      "Говори с OpenClaw по-русски или по-английски. В голосовом режиме ClawSona может начать озвучку, пока OpenClaw ещё пишет ответ.",
     hear_it: "Послушать голос",
-    hero_note: "Локальная речь · Русский и английский · Любое имя",
+    hero_note: "Локальное распознавание речи · Имя и голос на выбор",
     visual_label: "Голос с небольшим характером.",
     you: "ТЫ",
     hero_user: "«Мира, давай поговорим».",
     hero_reply: "«Конечно. О чём думаешь?»",
     visual_caption: "Пример диалога. Имя выбираешь ты.",
-    principle_1: "Речь обрабатывается рядом.",
-    principle_1_text: "Whisper распознаёт локально. Piper озвучивает локально.",
-    principle_2: "За общение отвечает OpenClaw.",
-    principle_2_text: "Один агент для контекста, модели и инструментов.",
-    principle_3: "Свой голос и своё имя.",
-    principle_3_text: "Своё имя. Свой голос. Свой темп.",
+    principle_1: "TinyASR слушает, пока ты говоришь",
+    principle_1_text:
+      "TinyASR распознаёт русскую или английскую речь на твоём устройстве уже во время записи.",
+    principle_2: "Слушай ответ по частям",
+    principle_2_text:
+      "Когда инструменты отключены, ClawSona озвучивает каждое предложение, как только получает его от OpenClaw.",
+    principle_3: "Прерви ответ словом «Стоп»",
+    principle_3_text:
+      "Имя повторять не нужно. ClawSona остановит озвучку и будет ждать следующий вопрос.",
     conversation_kicker: "МЕНЬШЕ ПЕЧАТАТЬ. БОЛЬШЕ ГОВОРИТЬ.",
     conversation_title: "Позови по имени.<br>Продолжай разговор.",
     conversation_description:
@@ -30,25 +34,35 @@ const translations = {
     tab_talk: "Поговорить",
     tab_learn: "Английский",
     tab_search: "Узнать о мире",
-    tab_music: "Музыка и дела",
+    tab_music: "Музыка",
+    tab_files: "Конспект",
     illustration_note: "Иллюстрация диалога, без подключения к модели.",
     listen_title: "А вот голос настоящий. Послушай.",
     sample_note:
       "Реальные сэмплы ElevenLabs, созданные из публичного текста. Можно использовать и локальный Piper. Эта страница не запрашивает доступ к микрофону.",
+    display_title: "Экран для мини‑ПК.",
+    display_description:
+      "На экране видно, когда ClawSona слушает, готовит ответ или говорит. Здесь можно перебить ответ, управлять музыкой и открыть сохранённый конспект.",
+    display_start:
+      "Запусти <code>uv run clawsona --display</code> и открой адрес из терминала.",
+    display_caption:
+      "Экран ClawSona на английском с примером конспекта и кнопкой Interrupt («Перебить»).",
     how_kicker: "МАЛЕНЬКИЙ КОМПЬЮТЕР. ПОНЯТНАЯ АРХИТЕКТУРА.",
     how_title: "Голос — ClawSona.<br>За диалогом — OpenClaw.",
     how_description:
       "ClawSona управляет микрофоном, распознаванием и озвучкой. OpenClaw ведёт разговор и выбирает инструменты. У каждой части своя задача.",
     pipeline_local: "НА ТВОЁМ УСТРОЙСТВЕ",
     pipeline_1: "Твой голос",
-    pipeline_1_text: "Silero находит речь.<br>Whisper превращает её в текст.",
+    pipeline_1_text:
+      "Silero обнаруживает речь. По умолчанию её распознаёт Whisper. TinyASR обрабатывает речь во время записи.",
     pipeline_agent: "АГЕНТ",
-    pipeline_2_text: "Контекст, запросы к модели<br>и вызовы инструментов.",
+    pipeline_2_text:
+      "OpenClaw хранит контекст диалога. Когда инструменты отключены, он передаёт текст ответа по частям через SSE.",
     pipeline_model: "По умолчанию: DeepSeek API",
     pipeline_reply: "СНОВА В ДИНАМИКАХ",
     pipeline_3: "Ответ вслух",
     pipeline_3_text:
-      "Локальный Piper на двух языках.<br>Или ElevenLabs по желанию.",
+      "ClawSona передаёт каждое готовое предложение на озвучку в Piper или ElevenLabs.",
     data_note:
       "Распознавание работает локально. Текст запросов отправляется выбранной модели. OpenClaw сохраняет историю сессий. При облачной озвучке текст ответа отправляется её провайдеру.",
     start_kicker: "СЛЕДУЮЩИЙ РАЗГОВОР НАЧИНАЕТСЯ ЗДЕСЬ.",
@@ -69,6 +83,13 @@ const translations = {
     setup_2: "Выбери имя",
     setup_2_note:
       "Добавь свой ключ DeepSeek API в .env. Затем укажи имя и необязательные варианты написания:",
+    setup_voice: "Включи TinyASR и потоковую озвучку",
+    setup_voice_note:
+      "Для TinyASR нужен Python 3.12 или 3.13. Подойдёт Mac с Apple Silicon и macOS 14 или новее либо компьютер с Linux и процессором x86-64.",
+    setup_voice_mode:
+      "Перед запуском установи эти значения в .env. В этом примере ClawSona распознаёт русскую речь и показывает локальный экран. Поиск и другие инструменты отключены, чтобы озвучка шла по частям.",
+    voice_settings:
+      "STT_PROVIDER=tinyasr\nSTT_LANGUAGE=ru\nCLAWSONA_MODULES=display\nOPENCLAW_STREAMING=true",
     setup_3: "Подготовь модели. Начинай говорить.",
     setup_run: "ЗАПУСК",
     setup_3_note:
@@ -79,16 +100,21 @@ const translations = {
     faq_title: "Несколько честных ответов.",
     faq_1_q: "Всё работает без интернета?",
     faq_1_a:
-      "Whisper и Piper работают локально после загрузки моделей. Интернет нужен для модели DeepSeek и веб-поиска.",
+      "Whisper, TinyASR и Piper работают локально после загрузки моделей. Интернет нужен для модели DeepSeek и веб-поиска.",
     faq_2_q: "Можно перебить ответ?",
     faq_2_a:
-      "Да: обратись по настроенному имени во время ответа и продолжай вопрос. После подтверждения обращения голос остановится. Для наушников есть режим прерывания любой фразой. Полноценного акустического эхоподавления нет: громкие колонки и наложение голосов могут мешать распознаванию.",
+      "Скажи «Стоп» без имени. ClawSona фильтрует звук из динамиков и сверяет команду с текстом своей озвучки. Если она сама произносит «стоп», скажи «Подожди» или нажми «Перебить» на локальном экране. Шум может помешать распознать команду.",
+    faq_stop_ru:
+      "При распознавании русской речи через TinyASR отдельный детектор проверяет команду «Стоп» по звуку. Он может прервать озвучку до того, как будет готов текст.",
+    faq_stream_q: "Почему иногда приходится ждать весь ответ?",
+    faq_stream_a:
+      "По умолчанию включён поиск. Если активны поиск, файлы, музыка или Gmail, ClawSona ждёт полный ответ. Для потоковой озвучки укажи <code>CLAWSONA_MODULES=display</code>, чтобы оставить экран, или <code>CLAWSONA_MODULES=</code>, чтобы оставить только голос. После изменения настройки перезапусти ClawSona.",
     faq_3_q: "Подойдёт любой мини-ПК?",
     faq_3_a:
       "Важны процессор, расположение микрофона и шум. Стартовая настройка — Whisper small на четырёх потоках CPU. Проверь живой диалог на своём устройстве и подбери модель, голос и длину паузы. Одинаковая задержка на всех устройствах не обещается.",
     faq_4_q: "А музыка и другие действия?",
     faq_4_a:
-      "OpenClaw ищет актуальные сведения в интернете и работает с файлами через модуль ClawSona. Яндекс Музыка экспериментальная и по умолчанию отключена.",
+      "Поиск включён по умолчанию. Добавь <code>files</code> в <code>CLAWSONA_MODULES</code>, чтобы OpenClaw мог читать и создавать локальные файлы и делать конспекты. Экспериментальная Яндекс Музыка подключается отдельно.",
     faq_5_q: "ClawSona бесплатная и открытая?",
     faq_5_a:
       "Код распространяется под GPL-3.0-or-later: его можно бесплатно использовать, изменять и распространять с соблюдением лицензии. У библиотек и голосовых моделей свои условия. Платные API и подписки оплачиваются отдельно.",
@@ -111,11 +137,11 @@ const scenes = {
   en: {
     talk: {
       audio: "en",
+      note: "Playback stops. You can ask a new question without saying Mira’s name again.",
       messages: [
-        ["user", "Mira, hello."],
-        ["assistant", "Hello! I'm Mira. What would you like to do today?"],
-        ["follow-up", "Why is the sky blue?"],
-        ["assistant", "Let's break it down with a simple example about light."],
+        ["user", "Mira, why is the sky blue?"],
+        ["assistant", "Air scatters blue light more than red light. When sunlight reaches the atmosphere…"],
+        ["follow-up", "Stop."],
       ],
     },
     learn: {
@@ -141,29 +167,33 @@ const scenes = {
     },
     music: {
       audio: "en",
+      note: "Yandex Music is experimental and requires setup and an account.",
       messages: [
         ["user", "Mira, play some jazz."],
-        ["tool", "clawsona_music · optional integration"],
-        [
-          "assistant",
-          "Music controls are available when the integration is connected.",
-        ],
-        ["follow-up", "What else can we do?"],
-        [
-          "assistant",
-          "Ask about the world, learn something new, or use the tools you connect to OpenClaw.",
-        ],
+        ["tool", "clawsona_music · playback started"],
+        ["assistant", "I've started playing jazz."],
+        ["follow-up", "Pause the music."],
+        ["assistant", "Paused."],
+      ],
+    },
+    files: {
+      audio: "en",
+      note: "Enable the files module to give ClawSona access to local files.",
+      messages: [
+        ["user", "Mira, save a short summary of our conversation on my desktop and open it."],
+        ["tool", "clawsona_files · summary saved and opened"],
+        ["assistant", "I saved the summary to your desktop and opened it."],
       ],
     },
   },
   ru: {
     talk: {
       audio: "ru",
+      note: "Озвучка остановлена. Теперь можно задать новый вопрос без имени.",
       messages: [
-        ["user", "Мира, привет."],
-        ["assistant", "Привет! Я Мира. Давай поговорим."],
-        ["follow-up", "Объясни, почему небо голубое."],
-        ["assistant", "Давай разберёмся на простом примере со светом."],
+        ["user", "Мира, почему небо голубое?"],
+        ["assistant", "Воздух рассеивает синий свет сильнее красного. Когда солнечный свет попадает в атмосферу…"],
+        ["follow-up", "Стоп."],
       ],
     },
     learn: {
@@ -186,18 +216,22 @@ const scenes = {
     },
     music: {
       audio: "ru",
+      note: "Яндекс Музыка — экспериментальная интеграция. Нужны настройка и аккаунт.",
       messages: [
         ["user", "Мира, включи джаз."],
-        ["tool", "clawsona_music · необязательная интеграция"],
-        [
-          "assistant",
-          "Управление музыкой доступно, когда интеграция подключена.",
-        ],
-        ["follow-up", "А что ещё можно сделать?"],
-        [
-          "assistant",
-          "Узнавать о мире, учиться новому и пользоваться инструментами, которые ты подключишь к OpenClaw.",
-        ],
+        ["tool", "clawsona_music · воспроизведение началось"],
+        ["assistant", "Включила джаз."],
+        ["follow-up", "Поставь музыку на паузу."],
+        ["assistant", "Поставила на паузу."],
+      ],
+    },
+    files: {
+      audio: "ru",
+      note: "Включи модуль files, чтобы дать ClawSona доступ к локальным файлам.",
+      messages: [
+        ["user", "Мира, сохрани короткий конспект нашего разговора на рабочий стол и открой его."],
+        ["tool", "clawsona_files · конспект сохранён и открыт"],
+        ["assistant", "Сохранила конспект на рабочем столе и открыла его."],
       ],
     },
   },
@@ -250,11 +284,8 @@ function renderScene() {
   document.getElementById("sample-language").textContent =
     data.audio === "ru" ? "РУССКИЙ" : "ENGLISH";
   const note = document.getElementById("scenario-note");
-  note.hidden = scenario !== "music";
-  note.textContent =
-    language === "ru"
-      ? "Яндекс Музыка — экспериментальная интеграция. Нужны настройка и аккаунт; в этом примере ничего не воспроизводится."
-      : "Yandex Music is experimental. Setup and an account are required; this example does not start music playback.";
+  note.hidden = !data.note;
+  note.textContent = data.note ?? "";
   const voice = document.getElementById("voice-sample");
   const path = `media/hello-${data.audio}.mp3`;
   if (voice.getAttribute("src") !== path) {

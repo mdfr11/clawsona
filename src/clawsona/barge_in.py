@@ -124,6 +124,9 @@ class BargeInListener:
         self._wake = WakeWordDetector(config.assistant_name, config.assistant_aliases)
         self._names = [config.assistant_name, *config.assistant_aliases]
         by_name = config.barge_in_mode == "name"
+        self._check_stop_word = (
+            by_name and config.stt_provider == "tinyasr" and config.stt_language == "ru"
+        )
         self._vad = VADDetector(
             config.vad_silence_duration_ms,
             min(SHORT_COMMAND_SPEECH_MS, config.barge_in_min_speech_ms)
@@ -136,7 +139,10 @@ class BargeInListener:
         options = (
             {"preferred_language": preferred_language} if preferred_language else {}
         )
-        if stage == "barge_in_check" and self._config.stt_provider == "local":
+        if stage == "barge_in_check" and self._config.stt_provider in (
+            "local",
+            "tinyasr",
+        ):
             options["confirmation_only"] = True
         with stage_timer(
             stage,
@@ -162,6 +168,11 @@ class BargeInListener:
             maxlen=min(maximum, max(regular_window, NAME_CHECK_BUFFER_MS // FRAME_MS))
         )
         self._vad.reset()
+        stop_word = None
+        if self._check_stop_word:
+            from clawsona.stop_word import StopWordDetector
+
+            stop_word = StopWordDetector()
         check = None
         snapshot, tail, recorded = [], [], []
         confirmed = speaking = False
@@ -182,6 +193,15 @@ class BargeInListener:
                 event = self._vad.process_chunk(chunk)
                 frames += 1
                 recent.append(chunk)
+                if (
+                    not confirmed
+                    and stop_word is not None
+                    and stop_word.detect(recent, self._vad.last_probability)
+                    and _can_stop_without_name("стоп", reply_text(), self._names)
+                ):
+                    notify()
+                    log_timing("barge_in_confirm", 0, mode="stop", detector="acoustic")
+                    return config.assistant_name
                 if check is not None:
                     tail.append(chunk)
                     if len(snapshot) + len(tail) >= maximum and not check.done():

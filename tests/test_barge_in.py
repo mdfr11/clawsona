@@ -11,6 +11,7 @@ from clawsona.barge_in import (
     is_reply_echo,
 )
 from clawsona.config import Settings
+from clawsona.stop_word import StopWordDetector
 from clawsona.vad import CHUNK_SIZE, FRAME_MS
 from clawsona.wakeword import WakeWordDetector
 
@@ -135,6 +136,61 @@ async def test_short_cancel_stops_without_waiting_for_more_speech(mocker, comman
     stt.transcribe_buffer.assert_awaited_once()
     assert len(stt.transcribe_buffer.await_args.args[0]) // (2 * CHUNK_SIZE) == 12
     audio.stop.assert_called_once()
+
+
+async def test_acoustic_stop_interrupts_even_with_an_unfinished_transcript(mocker):
+    watch, audio, stt = listener(
+        mocker, stt_provider="tinyasr", stt_language="ru", events={1: "speech_start"}
+    )
+    mocker.patch.object(
+        StopWordDetector, "detect", side_effect=lambda *args: len(args[0]) == 16
+    )
+    stt.transcribe_buffer.side_effect = lambda *_args, **_kwargs: ""
+    notify = MagicMock()
+    result = await asyncio.wait_for(
+        watch.listen(notify, lambda: "Продолжаю рассказ."), 1
+    )
+    assert result == "Мира"
+    notify.assert_called_once()
+    audio.stop.assert_called_once()
+
+
+async def test_acoustic_stop_is_vetoed_by_the_current_playback(mocker):
+    watch, audio, stt = listener(
+        mocker, stt_provider="tinyasr", stt_language="ru", events={1: "speech_start"}
+    )
+    tested = asyncio.Event()
+
+    def match(*args):
+        tested.set()
+        return True
+
+    mocker.patch.object(StopWordDetector, "detect", side_effect=match)
+    stt.transcribe_buffer.return_value = "Стоп."
+    stt.transcribe_buffer.side_effect = None
+    notify = MagicMock()
+    task = asyncio.create_task(
+        watch.listen(notify, lambda: "Скажи «стоп» в любой момент.")
+    )
+    await asyncio.wait_for(tested.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    notify.assert_not_called()
+    audio.stop.assert_called_once()
+
+
+def test_stop_detector_waits_for_the_end_of_the_short_word(mocker):
+    detect = mocker.patch("clawsona.stop_word._matches_stop", return_value=True)
+    detector = StopWordDetector()
+    recent = []
+    for probability in [0.1] * 4 + [0.9] * 10 + [0.1] * 3 + [0.9] * 3 + [0.1] * 4:
+        recent.append(np.ones(CHUNK_SIZE, dtype=np.int16))
+        assert not detector.detect(recent, probability)
+    detect.assert_not_called()
+    recent.append(np.zeros(CHUNK_SIZE, dtype=np.int16))
+    assert detector.detect(recent, 0.1)
+    detect.assert_called_once()
 
 
 @pytest.mark.asyncio

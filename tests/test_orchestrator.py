@@ -87,7 +87,8 @@ async def test_natural_file_request_reaches_openclaw(enabled):
         return_value="Мира, набросай список тем для урока и оставь его на рабочем столе."
     )
 
-    async def stream(messages):
+    async def stream(messages, *, stream=False):
+        assert stream == (not enabled)
         assert messages[-1]["content"] == (
             "набросай список тем для урока и оставь его на рабочем столе."
         )
@@ -636,13 +637,150 @@ async def test_music_pause_spans_all_sentences_and_is_released_on_tts_failure(fa
 
 
 @pytest.mark.asyncio
-async def test_transcribes_utterance_and_stops_recording():
-    orch = make_orchestrator()
+@pytest.mark.parametrize(
+    "enabled, active", [(False, True), (True, False), (True, True)]
+)
+async def test_transcribes_utterance_and_stops_recording(enabled, active):
+    orch = make_orchestrator(vad_adaptive_pause=enabled)
     orch._vad.process_chunk.side_effect = [None, "speech_start", None, "speech_end"]
-    assert await orch._listen_and_transcribe() == "привет"
+    assert await orch._listen_and_transcribe(active=active) == "привет"
+    orch._vad.reset.assert_called_once_with(adaptive_pause=enabled and active)
     orch._audio.stop.assert_called_once()
     data = orch._stt.transcribe_buffer.call_args.args[0]
     assert len(data) == CHUNK_SIZE * 2 * 4
+
+
+async def test_early_pause_keeps_cloud_recognition_after_capture():
+    orch = make_orchestrator(vad_adaptive_pause=True, stt_provider="deepgram")
+    orch._vad.process_chunk.side_effect = ["speech_start", "speech_pause", "speech_end"]
+
+    async def transcribe(pcm):
+        orch._audio.stop.assert_called_once()
+        assert len(pcm) == CHUNK_SIZE * 2 * 3
+        return "полный"
+
+    orch._stt.transcribe_buffer.side_effect = transcribe
+    assert await orch._listen_and_transcribe(active=True) == "полный"
+    orch._stt.transcribe_buffer.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "resume, preview_text",
+    [(False, "предварительный"), (True, "предварительный"), (False, "")],
+)
+async def test_local_recognition_overlaps_the_pause_and_rechecks_when_needed(
+    resume, preview_text
+):
+    orch = make_orchestrator(vad_adaptive_pause=True)
+    events = ["speech_start", "speech_pause"]
+    if resume:
+        events.extend(("speech_resume", "speech_pause"))
+    events.append("speech_end")
+    orch._vad.process_chunk.side_effect = events
+    preview_started = asyncio.Event()
+    capture_finished = asyncio.Event()
+    orch._audio.stop.side_effect = capture_finished.set
+    chunks = iter(np.full(CHUNK_SIZE, i, dtype=np.int16) for i in range(len(events)))
+
+    async def read():
+        if orch._audio.read_async.await_count == 3:
+            await asyncio.wait_for(preview_started.wait(), 1)
+            assert not capture_finished.is_set()
+        return next(chunks)
+
+    async def transcribe(pcm):
+        if not preview_started.is_set():
+            assert len(pcm) == CHUNK_SIZE * 2 * 2
+            preview_started.set()
+            await capture_finished.wait()
+            return preview_text
+        assert len(pcm) == CHUNK_SIZE * 2 * len(events)
+        return "полный"
+
+    orch._audio.read_async.side_effect = read
+    orch._stt.transcribe_buffer.side_effect = transcribe
+    use_preview = bool(preview_text) and not resume
+    text = await asyncio.wait_for(orch._listen_and_transcribe(active=True), 2)
+    assert text == (preview_text if use_preview else "полный")
+    assert orch._stt.transcribe_buffer.await_count == (1 if use_preview else 2)
+
+
+async def test_later_pause_restarts_preview_after_recognizer_finishes():
+    orch = make_orchestrator(vad_adaptive_pause=True)
+    orch._vad.process_chunk.side_effect = [
+        "speech_start",
+        "speech_pause",
+        "speech_resume",
+        "speech_pause",
+        None,
+        "speech_end",
+    ]
+    first_started = asyncio.Event()
+    finish_first = asyncio.Event()
+    first_finished = asyncio.Event()
+    second_started = asyncio.Event()
+
+    async def read():
+        frame = orch._audio.read_async.await_count
+        if frame == 3:
+            await first_started.wait()
+        if frame == 5:
+            finish_first.set()
+            await first_finished.wait()
+        if frame == 6:
+            await second_started.wait()
+        return np.full(CHUNK_SIZE, frame, dtype=np.int16)
+
+    async def transcribe(pcm):
+        samples = np.frombuffer(pcm, dtype=np.int16)
+        if not first_started.is_set():
+            assert samples[-1] == 2
+            first_started.set()
+            await finish_first.wait()
+            first_finished.set()
+            return "начало"
+        assert first_finished.is_set()
+        assert samples[-1] == 5
+        orch._audio.stop.assert_not_called()
+        second_started.set()
+        return "полная реплика"
+
+    orch._audio.read_async.side_effect = read
+    orch._stt.transcribe_buffer.side_effect = transcribe
+    assert (
+        await asyncio.wait_for(orch._listen_and_transcribe(active=True), 2)
+        == "полная реплика"
+    )
+    assert orch._stt.transcribe_buffer.await_count == 2
+
+
+async def test_cancelled_capture_joins_local_preview():
+    orch = make_orchestrator(vad_adaptive_pause=True)
+    orch._vad.process_chunk.side_effect = ["speech_start", "speech_pause"]
+    preview_started = asyncio.Event()
+    preview_closed = asyncio.Event()
+
+    async def read():
+        if orch._audio.read_async.await_count > 2:
+            await asyncio.Future()
+        return np.zeros(CHUNK_SIZE, dtype=np.int16)
+
+    async def transcribe(_):
+        preview_started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            preview_closed.set()
+
+    orch._audio.read_async.side_effect = read
+    orch._stt.transcribe_buffer.side_effect = transcribe
+    capture = asyncio.create_task(orch._listen_and_transcribe(active=True))
+    await asyncio.wait_for(preview_started.wait(), 1)
+    capture.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await capture
+    assert preview_closed.is_set()
+    orch._audio.stop.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -686,6 +824,7 @@ async def test_capture_keeps_both_phrases_across_thinking_pause_and_logs_endpoin
     assert capture["end_reason"] == "silence"
     assert capture["end_silence_ms"] == 1824
     assert capture["end_silence_config_ms"] == 1800
+    assert capture["end_silence_target_ms"] == 1800
 
 
 @pytest.mark.asyncio
@@ -744,13 +883,16 @@ async def test_continuous_speech_has_bounded_recording():
 
 
 @pytest.mark.asyncio
-async def test_tts_begins_before_model_finishes_and_generation_continues():
-    orch = make_orchestrator()
+@pytest.mark.parametrize("provider", ["piper", "elevenlabs"])
+async def test_tts_begins_before_model_finishes_and_generation_continues(provider):
+    orch = make_orchestrator(clawsona_modules=("display",), tts_provider=provider)
     speaking = asyncio.Event()
     generated = asyncio.Event()
 
-    async def stream(messages):
-        yield "Первое предложение. "
+    async def stream(messages, *, stream):
+        assert stream is True
+        yield "Первое предложение."
+        yield " "
         await asyncio.wait_for(speaking.wait(), 0.5)
         yield "Второе предложение."
         generated.set()
@@ -770,8 +912,16 @@ async def test_tts_begins_before_model_finishes_and_generation_continues():
 
 
 @pytest.mark.asyncio
-async def test_openclaw_final_reply_uses_one_tts_call_and_prepares_while_model_waits():
-    orch = make_orchestrator(tts_provider="elevenlabs", barge_in_enabled=True)
+@pytest.mark.parametrize("modules, streaming", [(("files",), True), ((), False)])
+async def test_openclaw_final_reply_uses_one_tts_call_and_prepares_while_model_waits(
+    modules, streaming
+):
+    orch = make_orchestrator(
+        tts_provider="elevenlabs",
+        barge_in_enabled=True,
+        clawsona_modules=modules,
+        openclaw_streaming=streaming,
+    )
     orch._barge_listener = MagicMock(listen=AsyncMock())
     prepared = asyncio.Event()
     closed = asyncio.Event()
@@ -804,13 +954,26 @@ async def test_openclaw_final_reply_uses_one_tts_call_and_prepares_while_model_w
 
 
 @pytest.mark.parametrize("provider", ["piper", "elevenlabs"])
-async def test_stop_matches_spoken_clip_instead_of_future_text(provider):
-    orch = make_orchestrator(tts_provider=provider, barge_in_enabled=True)
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_stop_matches_spoken_clip_instead_of_future_text(provider, streaming):
+    orch = make_orchestrator(
+        tts_provider=provider,
+        barge_in_enabled=True,
+        clawsona_modules=(),
+        openclaw_streaming=streaming,
+    )
     started = asyncio.Event()
+    stream_closed = asyncio.Event()
     first = "Сначала объясню правило."
 
-    async def stream(messages):
-        yield first + " Позже скажи стоп."
+    async def stream(messages, *, stream=False):
+        assert stream is streaming
+        try:
+            yield first + " Позже скажи стоп."
+            if streaming:
+                await asyncio.Future()
+        finally:
+            stream_closed.set()
 
     async def speak(text):
         assert text == first
@@ -830,6 +993,7 @@ async def test_stop_matches_spoken_clip_instead_of_future_text(provider):
     orch._barge_listener = MagicMock(listen=listen)
     await asyncio.wait_for(orch._think_and_speak("Объясни правило"), 2)
     assert orch._interrupted_reply
+    assert stream_closed.is_set()
     orch._tts.speak.assert_awaited_once_with(first)
 
 

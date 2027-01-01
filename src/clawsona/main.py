@@ -102,7 +102,16 @@ async def _run_voice(config, stt, chat, music, display, files) -> None:
         config.chat_model,
     )
     logger.info("Модули: %s", ", ".join(sorted(config.enabled_modules)) or "выключены")
-    if config.stt_provider == "local":
+    if config.stt_provider == "tinyasr":
+        logger.info(
+            "TinyASR en-ru-uk: язык %s, потоков %d, буфер начала речи %s, "
+            "базовая пауза завершения реплики %s",
+            config.stt_language,
+            config.whisper_cpu_threads,
+            format_duration(config.vad_pre_roll_ms / 1000),
+            format_duration(config.vad_silence_duration_ms / 1000),
+        )
+    elif config.stt_provider == "local":
         if config.whisper_backend == "whisper_cpp":
             model = config.whisper_cpp_model
             backend = "whisper.cpp"
@@ -111,7 +120,7 @@ async def _run_voice(config, stt, chat, music, display, files) -> None:
             backend = "faster-whisper CPU int8"
         logger.info(
             "Whisper %s (%s): язык %s, потоков %d, beam %d, "
-            "буфер начала речи %s, пауза завершения реплики %s",
+            "буфер начала речи %s, базовая пауза завершения реплики %s",
             model,
             backend,
             config.stt_language,

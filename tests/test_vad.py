@@ -86,6 +86,53 @@ def test_thinking_pause_does_not_end_turn_and_continuation_resets_timer(
     assert detector.last_end_silence_ms == 0
 
 
+@pytest.mark.parametrize(
+    "speech_frames, target_ms, silence_frames",
+    [(6, 1800, 57), (75, 1800, 57), (160, 2400, 75)],
+)
+def test_adaptive_pause_tracks_the_length_of_a_turn(
+    session, speech_frames, target_ms, silence_frames
+):
+    values = [0.9] * speech_frames + [0.1] * silence_frames
+    probabilities(session, values)
+    detector = VADDetector()
+    detector.reset(adaptive_pause=True)
+    chunk = np.zeros(CHUNK_SIZE, dtype=np.int16)
+    events = [detector.process_chunk(chunk) for _ in values]
+    assert events.count("speech_end") == 1
+    assert events[-1] == "speech_end"
+    assert detector.last_end_silence_target_ms == target_ms
+    assert detector.last_end_silence_ms == silence_frames * 32
+
+
+def test_short_pause_can_start_recognition_and_then_resume_without_ending(session):
+    values = [0.9] * 6 + [0.1] * 40 + [0.9] * 6 + [0.1] * 57
+    probabilities(session, values)
+    detector = VADDetector()
+    detector.reset(adaptive_pause=True)
+    chunk = np.zeros(CHUNK_SIZE, dtype=np.int16)
+    events = [detector.process_chunk(chunk) for _ in values]
+    assert events[6 + 37] == "speech_pause"  # 38 frames, 1216 ms of silence.
+    assert events[6 + 40] == "speech_resume"
+    assert events.count("speech_end") == 1
+    assert events[-1] == "speech_end"
+
+
+def test_adaptive_pause_keeps_a_continuation_after_a_long_thinking_pause(session):
+    values = [0.9] * 160 + [0.1] * 65 + [0.9] * 6 + [0.1] * 75
+    probabilities(session, values)
+    detector = VADDetector()
+    detector.reset(adaptive_pause=True)
+    chunk = np.zeros(CHUNK_SIZE, dtype=np.int16)
+    events = [detector.process_chunk(chunk) for _ in values]
+    assert events.count("speech_start") == 1
+    assert events[160 + 56] == "speech_pause"  # 57 frames, 1824 ms of silence.
+    assert events[160 + 65] == "speech_resume"
+    assert events[160 + 65 + 6 + 56] == "speech_pause"
+    assert events.count("speech_end") == 1
+    assert events[-1] == "speech_end"
+
+
 def test_hysteresis_keeps_quieter_speech_until_real_pause(session):
     probabilities(session, [0.9, 0.5, 0.5, 0.1])
     detector = VADDetector(min_speech_ms=32, silence_duration_ms=32, threshold=0.6)

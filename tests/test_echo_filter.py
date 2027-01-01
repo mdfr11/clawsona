@@ -58,6 +58,37 @@ def test_stopped_output_does_not_expose_unplayed_samples_as_echo(mocker):
     assert filter_.clean(unplayed, start + 1.08) is unplayed
 
 
+def test_short_playback_keeps_overlapping_voice_before_adaptive_filter_converges(
+    mocker,
+):
+    # Simulate the cold start of a native filter that still passes through echo.
+    native = mocker.patch("clawsona.speex_echo.load_echo_canceller").return_value
+    native.process.side_effect = lambda mic, reference: mic
+    rng = np.random.default_rng(42)
+    playback = rng.integers(-6000, 6000, size=8192, dtype=np.int16)
+    echo = np.pad(playback.astype(float), (700, 512))
+    echo[172:] += 0.25 * echo[:-172]
+    near = rng.integers(-1200, 1200, size=2048, dtype=np.int16)
+    mic = 0.5 * echo
+    mic[4096:6144] += near
+    filter_ = PlaybackEchoFilter(16000, frame_size=512)
+    start = time.perf_counter()
+    filter_.add(playback, 16000, start)
+    try:
+        clean = np.concatenate(
+            [
+                filter_.clean(
+                    np.rint(mic[i : i + 512]).astype(np.int16), start + i / 16000
+                )
+                for i in range(0, 8192, 512)
+            ]
+        )
+    finally:
+        filter_.close()
+    assert np.std(clean[3072:4096]) < 30
+    assert np.std(clean[4096:6144] - near) < 30
+
+
 def test_speex_tracks_reflections_with_quieter_speech_over_playback(mocker):
     rate, block = 16000, 512
     rng = np.random.default_rng(42)

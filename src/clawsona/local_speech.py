@@ -5,6 +5,7 @@ import time
 import wave
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -34,13 +35,13 @@ class LocalSTT:
         min_speech_ms=180,
         language="auto",
     ):
-        from faster_whisper import WhisperModel
-
         if not (model_path / "model.bin").is_file():
             raise FileNotFoundError(
                 f"Нет модели Whisper {model_path.name}. Выполните clawsona setup --only stt"
             )
-        self._model = WhisperModel(
+        from clawsona.whisper_encoder import SharedEncoderWhisper
+
+        self._model = SharedEncoderWhisper(
             str(model_path),
             device="cpu",
             compute_type="int8",
@@ -107,14 +108,31 @@ class LocalSTT:
                 text = self._reject("no_speech")
             else:
                 # The recorder keeps silence before and after the utterance.
-                # Classify its speech span but keep the original PCM for decoding.
+                # Keep the original PCM for decoding, including the wake word.
                 speech = audio[regions[0]["start"] : regions[-1]["end"]]
-                language = self._select_language(speech, preferred_language, metrics)
+                shared_encoder = (
+                    self._language == "auto"
+                    and not confirmation_only
+                    and self._model.model.is_multilingual
+                )
+                language = select_language = None
+                if shared_encoder:
+                    select_language = partial(
+                        self._select_encoded_language,
+                        speech,
+                        preferred_language,
+                        metrics,
+                    )
+                else:
+                    language = self._select_language(
+                        speech, preferred_language, metrics
+                    )
                 # Decoding is lazy: consume segments inside the measured scope.
-                with stage_timer("stt_decode"):
+                with stage_timer("stt_decode", shared_encoder=shared_encoder):
                     text = self._decode(
                         audio,
                         language,
+                        select_language=select_language,
                         beam_size=beam_size,
                         max_new_tokens=64 if confirmation_only else None,
                         without_timestamps=confirmation_only,
@@ -141,14 +159,40 @@ class LocalSTT:
         self.last_language_probability = round(probability, 3)
         return language
 
+    def _select_encoded_language(
+        self, speech, preferred_language, metrics, alternatives
+    ):
+        detected, probability = alternatives[0]
+        encoded_metrics = {}
+        language, probability, confident = choose_language(
+            detected, probability, alternatives, preferred_language, encoded_metrics
+        )
+        if confident is None:
+            metrics["language_fallback"] = True
+            language = self._select_language(speech, preferred_language, metrics)
+        else:
+            metrics.update(encoded_metrics)
+            self.last_confident_language = confident
+            self.last_language = language
+            self.last_language_probability = probability
+        return language, self._prompt_for_language(language)
+
+    def _prompt_for_language(self, language):
+        return self._wake_prompt if language == "ru" else self._english_wake_prompt
+
     def _decode(
-        self, audio, language, *, beam_size, max_new_tokens, without_timestamps
+        self,
+        audio,
+        language,
+        *,
+        select_language,
+        beam_size,
+        max_new_tokens,
+        without_timestamps,
     ) -> str:
         # Retain the recorder's pre-roll and pauses: trimming to exact VAD
         # boundaries can lose a short name or destabilize Whisper's decoding.
-        segments, _ = self._model.transcribe(
-            audio,
-            language=language,
+        options = dict(
             task="transcribe",
             beam_size=beam_size,
             max_new_tokens=max_new_tokens,
@@ -159,11 +203,19 @@ class LocalSTT:
             log_prob_threshold=self._min_logprob,
             compression_ratio_threshold=self._max_compression_ratio,
             vad_filter=False,
-            initial_prompt=self._wake_prompt
-            if language == "ru"
-            else self._english_wake_prompt,
             hotwords=self._hotwords,
         )
+        if select_language is None:
+            segments, _ = self._model.transcribe(
+                audio,
+                language=language,
+                initial_prompt=self._prompt_for_language(language),
+                **options,
+            )
+        else:
+            segments = self._model.transcribe_with_shared_encoder(
+                audio, select_language=select_language, **options
+            )
         accepted = []
         for segment in segments:
             self.last_transcript = " ".join([*accepted, segment.text.strip()]).strip()
@@ -352,10 +404,19 @@ async def open_stt(config):
         async with serve_whisper_cpp(config) as stt:
             yield stt
     else:
-        yield create_stt(config)
+        stt = create_stt(config)
+        try:
+            yield stt
+        finally:
+            if config.stt_provider == "tinyasr":
+                stt.close()
 
 
 def create_stt(config):
+    if config.stt_provider == "tinyasr":
+        from clawsona.tinyasr_stt import TinyASR
+
+        return TinyASR(config)
     if config.stt_provider == "local":
         return LocalSTT(
             config.whisper_model_path,

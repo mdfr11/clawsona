@@ -14,6 +14,23 @@ logger = logging.getLogger(__name__)
 CHANNELS = 1
 
 
+def decode_wav(source, sample_rate: int) -> np.ndarray:
+    """Resample Piper WAVs without faster-whisper's legacy av.open arguments."""
+    import av
+
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=sample_rate)
+    samples = []
+    with av.open(source, format="wav") as container:
+        for frame in container.decode(audio=0):
+            samples.extend(
+                block.to_ndarray().reshape(-1) for block in resampler.resample(frame)
+            )
+        samples.extend(
+            block.to_ndarray().reshape(-1) for block in resampler.resample(None)
+        )
+    return np.concatenate(samples) if samples else np.empty(0, dtype=np.int16)
+
+
 class AudioCapture:
     def __init__(
         self,

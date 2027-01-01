@@ -11,6 +11,7 @@
   <a href="#quick-start">Get started</a> ·
   <a href="https://github.com/mdfr11/clawsona">GitHub</a> ·
   <a href="#hear-the-voice">Hear the voices</a> ·
+  <a href="#local-display">See the screen</a> ·
   <a href="docs/README.ru.md">Русская документация</a> ·
   <a href="https://mdfr11.github.io/clawsona/">Project page</a> ·
   <a href="CONTRIBUTING.md">Contribute</a>
@@ -27,6 +28,10 @@ voice, and let OpenClaw manage the conversation, context and tools.
 | --- | --- | --- | --- |
 | “Mira, explain why the sky is blue.” | “Teach me a little Spanish.” | “What's the weather in Paris?” | “Play some jazz.” |
 | Ask a follow-up without repeating the name. | Learn with voice-aware model instructions. Local speech supports RU/EN; other pronunciations need a suitable voice. | OpenClaw searches the web for current information. | Optional Yandex Music is experimental. More actions require the corresponding OpenClaw tools. |
+
+With [file access enabled](#local-files), say “Save a short summary of our
+conversation on my desktop and open it.” The [local display](#local-display)
+can preview the result and open the saved file.
 
 These are example prompts, not prerecorded model results. Recognition and
 responses depend on your device, selected model and providers.
@@ -50,9 +55,9 @@ default and does not require a speech subscription.
 
 ![ClawSona pipeline: local speech, OpenClaw reasoning and tools, spoken reply](docs/assets/pipeline.svg)
 
-- **Local ears:** Silero VAD and faster-whisper on CPU.
+- **Local ears:** Silero VAD with faster-whisper, whisper.cpp or streaming TinyASR.
 - **Your identity:** configurable name and aliases, plus natural follow-up turns.
-- **OpenClaw:** conversation context, model requests and bounded tools.
+- **OpenClaw:** conversation context, web search, optional file and music tools.
 - **Your voice:** local bilingual Piper, or optional ElevenLabs streaming TTS.
 - **Visible performance:** readable timings for recording, recognition, model and playback.
 
@@ -113,7 +118,7 @@ uv run clawsona                  # Start; Ctrl+C to exit
 
 On macOS, allow microphone access for the terminal/application you use to run it.
 Choose `INPUT_DEVICE` and `OUTPUT_DEVICE` from `devices` if the defaults are wrong.
-`setup` requires internet access; speech models stay in `MODELS_DIR` afterwards.
+`setup` requires internet access. Piper and Whisper use `MODELS_DIR`. TinyASR uses its local model cache.
 
 `openclaw-setup` creates `~/.openclaw-clawsona`, configures the `clawsona` agent,
 and generates separate local gateway/tool tokens. It manages that dedicated
@@ -126,6 +131,10 @@ After a reply, continue speaking without the name for up to
 `VAD_SILENCE_DURATION_MS=1800` allows pauses within a sentence; increase it for
 longer thinking pauses, at the cost of a slower response after you finish.
 
+For voice conversation with the local display, run `CLAWSONA_MODULES=display uv run clawsona`.
+ClawSona speaks complete sentences as they arrive over SSE. A session with tool
+modules waits for the final reply. Set `OPENCLAW_STREAMING=false` to compare both modes.
+
 ## Configuration and optional features
 
 All settings live in `.env`; [.env.example](.env.example) lists the starting values.
@@ -135,13 +144,15 @@ selection, language practice, performance tuning, timings and Linux autostart.
 | Setting | Purpose |
 | --- | --- |
 | `ASSISTANT_NAME`, `ASSISTANT_ALIASES` | Name and optional comma-separated spellings |
-| `STT_LANGUAGE=auto` | Detect Russian or English, with a preference for the active conversation language when uncertain. `ru` or `en` forces one. |
+| `STT_PROVIDER=local` | Use Whisper, or select `tinyasr` for streaming recognition with a fixed language. |
+| `STT_LANGUAGE=auto` | Whisper can detect Russian or English. TinyASR requires `ru` or `en`. |
 | `WHISPER_MODEL=small` | Local recognition model; run `setup --only stt` after changing it |
 | `WHISPER_BACKEND=faster_whisper` | Set `whisper_cpp` to use an installed `whisper-server` with local GGML weights |
 | `TTS_PROVIDER=piper` | Local bilingual TTS; `elevenlabs` enables paid cloud speech |
 | `PIPER_VOICE`, `PIPER_ENGLISH_VOICE` | Local RU/EN voices; run `setup --only tts` after changing them |
 | `PIPER_ENGLISH_SPEED=1.0` | English Piper speaking speed. Use `0.8` for slower speech |
 | `FOLLOW_UP_WITHOUT_NAME=true` | Continue the conversation without repeating the name |
+| `VAD_ADAPTIVE_PAUSE=false` | Set to `true` to start local recognition during pauses. This setting gives long follow-ups more time to continue. |
 | `BARGE_IN_ENABLED=true`, `BARGE_IN_MODE=name` | Interrupt by name or use a short stop command. Use `speech` with headphones |
 | `BARGE_IN_ECHO_FILTER=true` | Suppress audio from the assistant's own voice before name recognition in `name` mode |
 | `BARGE_IN_CHECK_INTERVAL_MS=1200` | Interval between repeated voice checks |
@@ -158,6 +169,11 @@ to list voices, and `clawsona voice-test` to hear your selection. With Piper
 fallback enabled, ClawSona waits up to `ELEVENLABS_START_TIMEOUT_S=4` seconds for
 the first audio. If ElevenLabs fails before playback, ClawSona uses Piper and
 tries ElevenLabs again after 60 seconds. API usage is billed by the provider.
+
+For TinyASR, use Python 3.12 or 3.13 on Apple Silicon (macOS 14+) or Linux x86-64.
+Set `STT_PROVIDER=tinyasr` and `STT_LANGUAGE=ru` or `en` in `.env`.
+Run `uv run clawsona setup --only stt` once. TinyASR decodes speech during capture.
+ClawSona waits for the configured pause before sending the transcript to OpenClaw.
 
 On Apple Silicon, install `whisper-cpp` with Homebrew and set
 `WHISPER_BACKEND=whisper_cpp` to try GPU-accelerated recognition with Whisper
@@ -208,13 +224,14 @@ active modules.
 
 ### Local files
 
-Ask for the file task in your own words. OpenClaw selects the action from the request and conversation context.
+Add `files` to `CLAWSONA_MODULES` and restart ClawSona. Ask for the file task in
+your own words. OpenClaw selects the action from your request and the conversation.
 
 - “List the files in Downloads” and “Find the file report” show directory entries and matching paths.
 - “Open the file ~/Downloads/report.pdf” uses your system's viewer. “Read the file ~/Documents/notes.md” shows a preview of UTF-8 text.
 - “Create a file ~/Documents/notes.txt with text First line.” writes a new UTF-8 file. Use “Create an empty file notes.md” for a blank file.
 - “Create a document on the desktop” creates a blank `.txt` file with a new name.
-- “Summarize the file ~/Documents/notes.md” and “Summarize our conversation and open it” send the source text to a separate OpenClaw agent with tools disabled. Conversation notes cover the current session since its start or last reset.
+- “Summarize the file ~/Documents/notes.md” and “Save a short summary of our conversation on my desktop and open it” send the source text to a separate OpenClaw agent with tools disabled. Conversation notes cover the session since its start or last reset and include the current request.
 
 Use an absolute path or a path starting with `~/` to access any location your user can open. On macOS, searching by name uses Spotlight when available. Set `FILE_EXPORT_DIR` to change the default save folder from `~/Documents/ClawSona`. The display shows the file result when the display module is on.
 
@@ -226,17 +243,21 @@ startup on the same device. The default is [127.0.0.1:18893](http://127.0.0.1:18
 If that port or the configured `CLAWSONA_DISPLAY_PORT` is busy, ClawSona
 selects a free port and prints its address.
 
-The screen shows the device clock, voice state, and the current track. Use the
-screen to mute the microphone, pause or skip a track, or enter fullscreen mode.
+![ClawSona's local display during a spoken reply, with a saved conversation preview and the Interrupt button](docs/assets/display-preview.png)
+
+The screen shows the clock and the voice state. With their modules enabled, it
+also shows the current track or a file preview. Use **Interrupt** during a spoken
+reply to stop it. The screen also lets you mute the microphone, pause or skip a
+track, open the previewed file or enter fullscreen mode.
 The RU / EN switch changes the interface language. The speech configuration
 continues to control the languages that ClawSona recognizes and speaks.
 
 Add `display` to `CLAWSONA_MODULES` to enable the screen on every voice launch.
 If you leave the list unset, `DISPLAY_ENABLED=true` has the same effect.
 Set `DISPLAY_SHOW_CAPTIONS=false` to hide both sides of the conversation on
-the screen. Captions show only the active turn and the display stores no
-transcripts. The browser connects to the local assistant. Track artwork can
-come from Yandex Music.
+the screen. File previews remain visible until you hide them, reset the
+conversation or view another file result. The browser connects to the local
+assistant. Track artwork can come from Yandex Music.
 
 ## Data and current limitations
 
@@ -251,6 +272,9 @@ come from Yandex Music.
   or `sudo apt install libspeexdsp1` on Debian/Ubuntu). ClawSona detects the
   library at startup. Loud speakers, room reflections, and other voices can
   still interfere.
+  With Russian TinyASR, a local detector can recognize “Стоп” before the full
+  transcript is ready. ClawSona checks this command against its own speech.
+  If the reply contains “стоп”, say “Подожди” or use the Interrupt button.
   `BARGE_IN_MODE=speech` interrupts on VAD without waiting for recognition and
   requires headphones. `BARGE_IN_ENABLED=false` closes the mic during playback.
 - With `FOLLOW_UP_WITHOUT_NAME=true`, nearby speech may be treated as a follow-up

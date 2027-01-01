@@ -4,8 +4,7 @@ import threading
 import wave
 from pathlib import Path
 
-import numpy as np
-
+from clawsona.audio_io import decode_wav
 from clawsona.languages import speech_parts
 from clawsona.local_speech import PiperTTS
 from clawsona.timing import stage_timer
@@ -54,8 +53,6 @@ class MultilingualPiperTTS:
             voice.stop()
 
     async def save_wav(self, text: str, path: Path) -> None:
-        from faster_whisper.audio import decode_audio
-
         parts = speech_parts(text, self._last_language)
         for language, _ in parts:
             await self._voice(language)
@@ -75,9 +72,7 @@ class MultilingualPiperTTS:
                         with wave.open(buffer, "wb") as wav:
                             self._voices[language].synthesize_wav(part.strip(), wav)
                         buffer.seek(0)
-                        pcm = (
-                            decode_audio(buffer, sampling_rate=sample_rate) * 32767
-                        ).astype(np.int16)
+                        pcm = decode_wav(buffer, sample_rate=sample_rate)
                         output.writeframes(pcm.tobytes())
 
         await asyncio.to_thread(synthesize)

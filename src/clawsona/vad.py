@@ -4,6 +4,8 @@ SAMPLE_RATE = 16000
 FRAME_MS = 32
 CHUNK_SIZE = SAMPLE_RATE * FRAME_MS // 1000
 SHORT_COMMAND_SPEECH_MS = 3 * FRAME_MS
+SHORT_UTTERANCE_MS = 2000
+LONG_UTTERANCE_MS = 5000
 
 
 class VADDetector:
@@ -41,29 +43,53 @@ class VADDetector:
         )
         is_speech = self.last_probability >= threshold
         if is_speech:
+            # Count an internal pause in the speech span once speech resumes.
+            self._speech_span_ms += self._silence_ms + FRAME_MS
             self._silence_ms = 0
-            self._speech_ms += FRAME_MS
-            if not self._speaking and self._speech_ms >= self._min_speech_ms:
+            if not self._speaking and self._speech_span_ms >= self._min_speech_ms:
                 self._speaking = True
                 return "speech_start"
+            if self._pause_candidate:
+                self._pause_candidate = False
+                return "speech_resume"
         elif not self._speaking:
-            self._speech_ms = 0
+            self._speech_span_ms = 0
         else:
             self._silence_ms += FRAME_MS
-            if self._silence_ms >= self._silence_duration_ms:
+            target_ms = self._end_silence_target()
+            if self._silence_ms >= target_ms:
                 self.last_end_silence_ms = self._silence_ms
+                self.last_end_silence_target_ms = target_ms
                 self._speaking = False
-                self._speech_ms = 0
+                self._pause_candidate = False
+                self._speech_span_ms = 0
                 self._silence_ms = 0
                 return "speech_end"
+            if self._adaptive_pause and not self._pause_candidate:
+                # On long turns, use the base pause to start recognition while
+                # the longer endpoint still protects a continuation.
+                preview_ms = self._silence_duration_ms
+                if self._speech_span_ms < SHORT_UTTERANCE_MS:
+                    preview_ms = preview_ms * 2 // 3
+                if self._silence_ms >= preview_ms:
+                    self._pause_candidate = True
+                    return "speech_pause"
         return None
 
-    def reset(self) -> None:
+    def _end_silence_target(self) -> int:
+        if self._adaptive_pause and self._speech_span_ms >= LONG_UTTERANCE_MS:
+            return min(5000, self._silence_duration_ms + 600)
+        return self._silence_duration_ms
+
+    def reset(self, *, adaptive_pause: bool = False) -> None:
+        self._adaptive_pause = adaptive_pause
         self._h = np.zeros((1, 1, 128), dtype=np.float32)
         self._c = np.zeros((1, 1, 128), dtype=np.float32)
         self._context = np.zeros((1, 64), dtype=np.float32)
         self._speaking = False
-        self._speech_ms = 0
+        self._pause_candidate = False
+        self._speech_span_ms = 0
         self._silence_ms = 0
         self.last_probability = 0.0
         self.last_end_silence_ms = 0
+        self.last_end_silence_target_ms = 0

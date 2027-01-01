@@ -79,6 +79,9 @@ class PlaybackEchoFilter:
             self._native = load_echo_canceller(sample_rate, frame_size)
         self._delay = None
         self._last_frame = None
+        self._paths = []
+        self._alignment_checks = 0
+        self._consistent_matches = 0
 
     @property
     def backend(self):
@@ -94,6 +97,9 @@ class PlaybackEchoFilter:
         self._native.reset()
         self._delay = None
         self._last_frame = None
+        self._paths.clear()
+        self._alignment_checks = 0
+        self._consistent_matches = 0
 
     def _index(self, timestamp):
         return round((timestamp - self._epoch) * self._rate)
@@ -168,7 +174,7 @@ class PlaybackEchoFilter:
             if abs(index - self._last_frame - pcm.size) > pcm.size // 2:
                 self._reset_adaptive()
         match = None
-        if not native or self._delay is None:
+        if not native or self._delay is None or self._alignment_checks < 4:
             match = _echo_match(signal, reference, threshold=0.43)
         if native:
             if match is not None:
@@ -183,19 +189,45 @@ class PlaybackEchoFilter:
                 clean = self._native.process(pcm, reference[offset : offset + pcm.size])
                 self._last_frame = index
                 if match is None:
+                    if self._consistent_matches >= 2:
+                        residual = signal.copy()
+                        for offset, gain in self._paths:
+                            residual -= gain * reference[offset : offset + pcm.size]
+                        return (
+                            np.clip(np.rint(residual), -32768, 32767)
+                            .astype(np.int16)
+                            .reshape(pcm.shape)
+                        )
                     return clean
         if match is None:
             return pcm
         peak, echo = match
         residual = signal - echo
         # A nearby delayed copy may be a reflection from the same speaker.
-        around_peak = reference[
-            max(0, peak - self._reflection_span) : peak
-            + len(signal)
-            + self._reflection_span
-        ]
+        left = max(0, peak - self._reflection_span)
+        around_peak = reference[left : peak + len(signal) + self._reflection_span]
+        paths = [(peak, echo)]
         if reflection := _echo_match(residual, around_peak, threshold=0.48):
             residual -= reflection[1]
+            paths.append((left + reflection[0], reflection[1]))
+        if native:
+            # A short prompt may finish before Speex converges. Retain the
+            # direct path and a strong reflection only after a close match,
+            # so a simultaneous user's voice cannot set the echo gain.
+            self._alignment_checks += 1
+            if np.linalg.norm(residual) < 0.12 * np.linalg.norm(signal):
+                offsets = [offset for offset, _ in paths]
+                waves = np.column_stack(
+                    [reference[offset : offset + pcm.size] for offset in offsets]
+                )
+                gains = np.linalg.lstsq(waves, signal, rcond=None)[0]
+                if offsets == [offset for offset, _ in self._paths]:
+                    self._consistent_matches += 1
+                else:
+                    self._consistent_matches = 1
+                self._paths = list(zip(offsets, gains, strict=True))
+            else:
+                self._consistent_matches = 0
         return (
             np.clip(np.rint(residual), -32768, 32767)
             .astype(np.int16)

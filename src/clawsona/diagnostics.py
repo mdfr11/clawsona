@@ -26,11 +26,18 @@ async def doctor(config, check_llm=False, check_audio=True, check_speech=False) 
 
     report("Настройки модели", lambda: create_chat_client(config).model)
     report("Модули", lambda: ", ".join(sorted(config.enabled_modules)) or "выключены")
-    if config.stt_provider == "local":
+    if config.stt_provider in ("local", "tinyasr"):
         report(
             "Silero VAD", lambda: importlib.import_module("faster_whisper.vad") and None
         )
-        if config.whisper_backend == "whisper_cpp":
+        if config.stt_provider == "tinyasr":
+            from clawsona.tinyasr_stt import load_model
+
+            report(
+                "TinyASR en-ru-uk",
+                lambda: load_model(config.whisper_cpu_threads) and config.stt_language,
+            )
+        elif config.whisper_backend == "whisper_cpp":
             report(
                 "whisper-server",
                 lambda: require(
@@ -164,8 +171,7 @@ def require(value, message):
 
 async def check_local_speech(config) -> str:
     """Exercise real TTS → PCM resampling → STT without speakers or a microphone."""
-    from faster_whisper.audio import decode_audio
-
+    from clawsona.audio_io import decode_wav
     from clawsona.local_speech import PiperTTS, open_stt
 
     def synthesize():
@@ -185,7 +191,7 @@ async def check_local_speech(config) -> str:
         output.seek(0)
         import numpy as np
 
-        pcm = (decode_audio(output, sampling_rate=16000) * 32767).astype(np.int16)
+        pcm = decode_wav(output, sample_rate=16000)
         from clawsona.vad import CHUNK_SIZE, VADDetector
 
         vad = VADDetector(
@@ -207,7 +213,11 @@ async def check_local_speech(config) -> str:
         return pcm.tobytes(), time.perf_counter() - started
 
     pcm, synthesis_s = await asyncio.to_thread(synthesize)
-    local_config = config.model_copy(update={"stt_provider": "local"})
+    local_config = (
+        config.model_copy(update={"stt_provider": "local"})
+        if config.stt_provider == "deepgram"
+        else config
+    )
     async with open_stt(local_config) as stt:
         started = time.perf_counter()
         transcript = await stt.transcribe_buffer(pcm)
