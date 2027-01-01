@@ -15,7 +15,7 @@ CHANNELS = 1
 
 
 def decode_wav(source, sample_rate: int) -> np.ndarray:
-    """Resample Piper WAVs without faster-whisper's legacy av.open arguments."""
+    """Resample local voice WAVs to mono PCM."""
     import av
 
     resampler = av.AudioResampler(format="s16", layout="mono", rate=sample_rate)

@@ -100,6 +100,7 @@ def check_distribution(directory):
             "clawsona/display_assets/icons.svg",
             "clawsona/display_assets/LUCIDE-LICENSE",
             "clawsona/openclaw_plugin/index.js",
+            "clawsona/openclaw_plugin/deepseek.js",
             "clawsona/openclaw_plugin/openclaw.plugin.json",
             "clawsona/openclaw_plugin/package.json",
         }
@@ -150,6 +151,7 @@ def check_distribution(directory):
             "src/clawsona/stop_word.py",
             "src/clawsona/stop_ru.npz",
             "openclaw/clawsona-tools/index.js",
+            "openclaw/clawsona-tools/deepseek.js",
             ".github/workflows/ci.yml",
             "docs/README.ru.md",
             "docs/RELEASING.md",

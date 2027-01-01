@@ -43,12 +43,20 @@ async def test_selected_tools_block_disabled_routes(mocker):
             },
         ) as response:
             assert await response.json() == {"results": []}
-    search.assert_awaited_once_with(
-        "погода в Крымске",
-        config.deepseek_api_key,
-        day_offset=0,
-        time_zone="Europe/Moscow",
-    )
+        async with session.post(
+            server.make_url("/search"),
+            headers={"Authorization": "Bearer test"},
+            json={"query": "погода в Тбилиси"},
+        ) as response:
+            assert response.status == 200
+        first, second = search.await_args_list
+        search_session = first.kwargs["session"]
+        assert first.args == ("погода в Крымске", config.deepseek_api_key)
+        assert first.kwargs["day_offset"] == 0
+        assert first.kwargs["time_zone"] == "Europe/Moscow"
+        assert second.kwargs["session"] is search_session
+        assert not search_session.closed
+    assert search_session.closed
     player.assert_not_called()
 
 

@@ -243,11 +243,21 @@ CLAWSONA_MODULES=search,files,display
 После изменения списка перезапустите ClawSona. Если Gateway запущен отдельно,
 перезапустите и его. Команда `clawsona doctor --no-audio` показывает активные модули.
 
-Для голосового диалога с локальным экраном запустите
-`CLAWSONA_MODULES=display uv run clawsona`. В этом режиме OpenClaw передаёт текст
-по частям через SSE. ClawSona начинает озвучку с первого готового предложения.
-При включённых модулях поиска, файлов, музыки или Gmail ClawSona ждёт итоговый ответ.
-Для сравнения режимов задайте `OPENCLAW_STREAMING=false` перед запуском.
+Для голосового диалога с поиском и локальным экраном запустите
+`CLAWSONA_MODULES=search,display uv run clawsona`. По умолчанию поиск включён.
+OpenClaw передаёт ответ по частям через SSE. ClawSona может начать озвучку,
+как только получит первое предложение. Если нужен поиск, OpenClaw вызывает
+`clawsona_search` и передаёт ответ по тому же соединению.
+
+Для обычного голосового диалога ClawSona отключает рассуждение в DeepSeek Flash.
+При явном запросе на поиск модель рассуждает с первого запроса. Если OpenClaw
+решит искать в ходе разговора, ClawSona включит рассуждение при обработке
+результатов. Чтобы вернуть режим DeepSeek по умолчанию, задайте
+`DEEPSEEK_FAST_CHAT=false` в `.env` и перезапустите шлюз ClawSona.
+
+Если поиск отключён, потоковая озвучка работает при отключённых модулях
+файлов, музыки и Gmail. Чтобы всегда ждать полный ответ, задайте
+`OPENCLAW_STREAMING=false` перед запуском.
 
 ## Возможности OpenClaw
 
@@ -466,10 +476,8 @@ uv run clawsona voice-test --voice ru_RU-dmitri-medium --output /tmp/clawsona-dm
 Звук поступает сразу в PCM 24 кГц: дополнительный SDK и FFmpeg не нужны.
 Подключение к ElevenLabs начинается параллельно с запросом к модели и закрывается
 после ответа, ошибки или отмены. Пока модель думает, служебные сообщения поддерживают
-соединение; текст для синтеза отправляется только после получения ответа.
-Готовый ответ OpenClaw передаётся в один поток озвучки целиком, чтобы не создавать
-новое подключение и паузу перед каждым предложением. Русский и английский остаются
-в одном контексте голоса.
+соединение. При потоковой озвучке ClawSona передаёт готовые предложения по одному.
+При `OPENCLAW_STREAMING=false` ClawSona передаёт весь ответ за один раз.
 Это платный API, кредиты расходуются на текст ответа. В ключе достаточно
 `Text to Speech → Access` и `Voices → Read`; остальные права не требуются.
 Сохраните ключ в локальном `.env`, затем получите доступные ID:
@@ -545,6 +553,37 @@ uv run clawsona voice-test --say "Скажи Hello, how are you? и продол
 она использует только указанную модель. В обычном текстовом режиме контекст
 микрофона модели не передаётся. Определение языка не делает короткие и смешанные
 реплики безошибочными; выбранный Whisper язык виден в замерах `stt`.
+
+### Английский голос LoudKit
+
+При `TTS_PROVIDER=loudkit` ClawSona озвучивает английские фрагменты с помощью
+LoudKit, а русские с помощью Piper. Для английского используется модель
+`loudr-1-turbo` через ONNX Runtime на CPU. Для установки нужно около 2,5 ГБ
+на диске. При первом английском ответе ClawSona загружает модель в память.
+
+```bash
+uv sync --extra loudkit
+TTS_PROVIDER=loudkit uv run --extra loudkit clawsona setup --only tts
+TTS_PROVIDER=loudkit uv run --extra loudkit clawsona voice-test --say "Wait, really?"
+```
+
+Для постоянного использования добавьте `TTS_PROVIDER=loudkit` в `.env` и
+запускайте `uv run --extra loudkit clawsona`. По умолчанию выбран голос
+`joe`. Через `LOUDKIT_VOICE` можно выбрать другой
+[английский голос](https://github.com/loudreader/loudkit/blob/main/VOICES.md).
+
+На Mac с Apple Silicon можно выбрать CoreML. Для него нужны отдельные пакеты
+модели. ClawSona использует тот же голос и тот же файл `loudr-1-turbo.safetensors`.
+
+```bash
+uv sync --extra loudkit --extra loudkit-coreml
+TTS_PROVIDER=loudkit LOUDKIT_BACKEND=coreml uv run --extra loudkit-coreml clawsona setup --only tts
+TTS_PROVIDER=loudkit LOUDKIT_BACKEND=coreml uv run --extra loudkit-coreml clawsona voice-test --say "Wait, really?"
+```
+
+Для диалога задайте `LOUDKIT_BACKEND=coreml` в `.env` и запускайте
+`uv run --extra loudkit-coreml clawsona`. Значение `onnx` возвращает
+ONNX Runtime на CPU.
 
 ## Замеры времени
 
@@ -635,11 +674,10 @@ Whisper и решением `addressed`, `follow_up`, `ignored` или `rejected
 STT включает вложенные VAD и декодирование. Захват и `stt_preview` могут идти
 одновременно. Модель и озвучка тоже могут перекрываться. У `llm`
 поле `provider_wait` учитывает только ожидание данных провайдера, исключая
-ожидание освобождения очереди озвучки. В OpenClaw первый текст — окончательный
-ответ агента после инструментов, а не первый токен DeepSeek. Вызовы инструментов
-проходят через отдельные HTTP-запросы Gateway: у них `turn="-"` и свой
-`tool_call`, сопоставляйте их с ответом по временным меткам. Параметры запросов
-в замеры не записываются.
+ожидание освобождения очереди озвучки. OpenClaw вызывает инструменты отдельными
+HTTP-запросами. У таких запросов `turn="-"` и свой `tool_call`. Чтобы связать
+поиск с ответом, сравните поле `gateway_run` в записях `tool` и `openclaw_request`.
+Если поля нет, сравните время событий. Параметры запросов в замеры не записываются.
 
 ## Текстовый режим
 

@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     )
 
     deepseek_api_key: str = Field("", repr=False)
+    deepseek_fast_chat: bool = True
     openclaw_url: str = "http://127.0.0.1:18791/v1"
     openclaw_gateway_token: str = Field("", repr=False)
     openclaw_agent: str = Field("clawsona", pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -54,7 +55,9 @@ class Settings(BaseSettings):
     max_history_turns: int = Field(12, ge=1, le=100)
 
     stt_provider: Literal["local", "tinyasr", "deepgram"] = "local"
-    tts_provider: Literal["piper", "elevenlabs", "edge"] = "piper"
+    tts_provider: Literal["piper", "loudkit", "elevenlabs", "edge"] = "piper"
+    loudkit_voice: str = Field("joe", pattern=r"^[a-z][a-z0-9_-]*$")
+    loudkit_backend: Literal["onnx", "coreml"] = "onnx"
     elevenlabs_api_key: str = Field("", repr=False)
     elevenlabs_voice_id: str = Field("", pattern=r"^[A-Za-z0-9_-]*$")
     elevenlabs_model: str = Field(
@@ -207,6 +210,10 @@ class Settings(BaseSettings):
     @property
     def piper_english_model_path(self) -> Path:
         return self.models_dir / "piper" / f"{self.piper_english_voice}.onnx"
+
+    @property
+    def loudkit_model_path(self) -> Path:
+        return self.models_dir / "loudkit" / "loudr-1-turbo"
 
     @property
     def whisper_model_path(self) -> Path:

@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import urlparse
 
 from clawsona.modules import OPENCLAW_TOOLS
-from clawsona.prompts import AGENT_SYSTEM_PROMPT
+from clawsona.prompts import AGENT_SYSTEM_PROMPT, VOICE_INPUT_INSTRUCTIONS
 from clawsona.timing import stage_timer
 
 _WORKSPACE_AGENT_INSTRUCTIONS = (
@@ -65,6 +65,9 @@ def child_env(config):
         "OPENCLAW_GATEWAY_TOKEN": config.openclaw_gateway_token,
         "CLAWSONA_TOOLS_TOKEN": config.clawsona_tools_token,
         "CLAWSONA_OPENCLAW_MODULES": ",".join(config.openclaw_tool_modules),
+        "CLAWSONA_VOICE_PROMPT": (
+            VOICE_INPUT_INSTRUCTIONS.strip() if config.deepseek_fast_chat else ""
+        ),
     }
 
 
@@ -124,8 +127,27 @@ def _sync_workspace_instructions(workspace):
             _replace_if_unchanged(path, source, source.replace(old, new, 1))
 
 
+def _sync_deepseek_token_limit(data):
+    provider = data.get("models", {}).get("providers", {}).get("deepseek", {})
+    if (
+        provider.get("baseUrl") != "https://api.deepseek.com"
+        or provider.get("api") != "openai-completions"
+    ):
+        return False
+    for model in provider.get("models", []):
+        if (
+            model.get("id") == "deepseek-flash"
+            and model.get("api", provider["api"]) == "openai-completions"
+        ):
+            compat = model.setdefault("compat", {})
+            if "maxTokensField" not in compat:
+                compat["maxTokensField"] = "max_tokens"
+                return True
+    return False
+
+
 def _sync_tool_modules(config):
-    """Refresh tools and workspace instructions in the managed profile."""
+    """Refresh tools, model compatibility, and instructions in the managed profile."""
     target = profile_dir(config) / "openclaw.json"
     try:
         source = target.read_text()
@@ -154,7 +176,8 @@ def _sync_tool_modules(config):
     ]
     allowed.extend(_enabled_tools(config))
     agent_added = _add_notes_agent(config, agents, target.parent)
-    if previous == allowed and not agent_added:
+    model_updated = _sync_deepseek_token_limit(data)
+    if previous == allowed and not agent_added and not model_updated:
         return
     tools["allow"] = allowed
     _replace_if_unchanged(
@@ -310,6 +333,7 @@ async def prepare_openclaw(config):
         "cron": {"enabled": False},
     }
     _add_notes_agent(config, data["agents"]["list"], root)
+    _sync_deepseek_token_limit(data)
     target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
     target.chmod(0o600)
     (workspace / "SOUL.md").write_text(AGENT_SYSTEM_PROMPT)

@@ -58,7 +58,7 @@ default and does not require a speech subscription.
 - **Local ears:** Silero VAD with faster-whisper, whisper.cpp or streaming TinyASR.
 - **Your identity:** configurable name and aliases, plus natural follow-up turns.
 - **OpenClaw:** conversation context, web search, optional file and music tools.
-- **Your voice:** local bilingual Piper, or optional ElevenLabs streaming TTS.
+- **Your voice:** local bilingual Piper, optional LoudKit for English, or ElevenLabs streaming TTS.
 - **Visible performance:** readable timings for recording, recognition, model and playback.
 
 The default setup uses the official DeepSeek API through a separate OpenClaw
@@ -131,9 +131,16 @@ After a reply, continue speaking without the name for up to
 `VAD_SILENCE_DURATION_MS=1800` allows pauses within a sentence; increase it for
 longer thinking pauses, at the cost of a slower response after you finish.
 
-For voice conversation with the local display, run `CLAWSONA_MODULES=display uv run clawsona`.
-ClawSona speaks complete sentences as they arrive over SSE. A session with tool
-modules waits for the final reply. Set `OPENCLAW_STREAMING=false` to compare both modes.
+For voice conversation with search and the local display, run
+`CLAWSONA_MODULES=search,display uv run clawsona`. Search is on by default.
+OpenClaw runs the search and sends the reply over the same SSE connection.
+ClawSona can start speaking as soon as the first sentence is ready.
+ClawSona disables thinking in DeepSeek Flash for ordinary voice conversations.
+It keeps thinking on for explicit search requests and enables it after a tool
+call. Set `DEEPSEEK_FAST_CHAT=false` and restart the ClawSona gateway to use
+DeepSeek's default mode for all turns.
+With search off, streaming works when no other tool modules are active.
+Set `OPENCLAW_STREAMING=false` to wait for the full reply.
 
 ## Configuration and optional features
 
@@ -163,6 +170,17 @@ selection, language practice, performance tuning, timings and Linux autostart.
 | `MUSIC_DUCK_RATIO=0.2`, `MUSIC_FADE_DURATION_MS=200` | Relative speech volume and fade duration |
 | `MUSIC_AUTO_NEXT=true` | Advance on natural track end; stop when the queue finishes |
 | `MUSIC_FOLLOW_UP=commands` | During music, accept only short controls without a name; conversation requires the name |
+
+For local English speech with LoudKit, run `uv sync --extra loudkit` and
+`TTS_PROVIDER=loudkit uv run --extra loudkit clawsona setup --only tts`.
+The ONNX release of `loudr-1-turbo` needs about 2.5 GB of disk space. Set
+`TTS_PROVIDER=loudkit` in `.env` and use `uv run --extra loudkit clawsona`.
+Russian spans use Piper. Select an [English voice](https://github.com/loudreader/loudkit/blob/main/VOICES.md)
+with `LOUDKIT_VOICE` (default `joe`).
+
+On Apple Silicon, set `LOUDKIT_BACKEND=coreml` and use `--extra loudkit-coreml`
+for both `clawsona setup --only tts` and subsequent runs. CoreML uses separate
+model packages in the same directory. The default backend is `onnx`.
 
 ElevenLabs requires your API key and voice ID. Use `clawsona elevenlabs-voices`
 to list voices, and `clawsona voice-test` to hear your selection. With Piper

@@ -59,23 +59,38 @@ async def doctor(config, check_llm=False, check_audio=True, check_speech=False) 
             "Deepgram key",
             lambda: require(config.deepgram_api_key, "Задайте DEEPGRAM_API_KEY"),
         )
-    if config.tts_provider == "piper":
+    if config.tts_provider in {"piper", "loudkit"}:
         report("Piper", lambda: importlib.import_module("piper") and None)
         report("Голос Piper", lambda: check_file(config.piper_model_path))
         report(
             "Конфигурация Piper",
             lambda: check_file(config.piper_model_path.with_suffix(".onnx.json")),
         )
-        report(
-            "Английский голос Piper",
-            lambda: check_file(config.piper_english_model_path),
-        )
-        report(
-            "Конфигурация английского Piper",
-            lambda: check_file(
-                config.piper_english_model_path.with_suffix(".onnx.json")
-            ),
-        )
+        if config.tts_provider == "loudkit":
+            from clawsona.loudkit_tts import check_loudkit
+
+            report(
+                f"Английский голос LoudKit ({config.loudkit_backend})",
+                lambda: (
+                    check_loudkit(
+                        config.loudkit_model_path,
+                        config.loudkit_voice,
+                        config.loudkit_backend,
+                    )
+                    and config.loudkit_voice
+                ),
+            )
+        else:
+            report(
+                "Английский голос Piper",
+                lambda: check_file(config.piper_english_model_path),
+            )
+            report(
+                "Конфигурация английского Piper",
+                lambda: check_file(
+                    config.piper_english_model_path.with_suffix(".onnx.json")
+                ),
+            )
     elif config.tts_provider == "elevenlabs":
         from clawsona.local_speech import create_tts
 
@@ -177,12 +192,21 @@ async def check_local_speech(config) -> str:
     def synthesize():
         started = time.perf_counter()
         english = config.stt_language == "en"
-        tts = PiperTTS(
-            config.piper_english_model_path if english else config.piper_model_path
-        )
+        if english and config.tts_provider == "loudkit":
+            from clawsona.loudkit_tts import LoudKitTTS
+
+            tts = LoudKitTTS(
+                config.loudkit_model_path,
+                config.loudkit_voice,
+                backend=config.loudkit_backend,
+            )
+        else:
+            tts = PiperTTS(
+                config.piper_english_model_path if english else config.piper_model_path
+            )
         output = io.BytesIO()
         with wave.open(output, "wb") as wav:
-            tts._voice.synthesize_wav(
+            tts.synthesize_wav(
                 "Hello. Today we are learning English."
                 if english
                 else "Привет. Сегодня мы изучаем русский язык.",

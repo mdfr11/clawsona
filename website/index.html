@@ -123,8 +123,8 @@
           <div>
             <strong data-i18n="principle_2">Hear the first sentence sooner</strong>
             <p data-i18n="principle_2_text">
-              With tool modules off, ClawSona reads each sentence aloud as
-              OpenClaw sends it.
+              ClawSona can read each sentence aloud as OpenClaw sends it,
+              even with web search enabled.
             </p>
           </div>
         </div>
@@ -323,8 +323,8 @@
                 >THE AGENT</span
               ><strong>OpenClaw</strong>
               <p data-i18n="pipeline_2_text">
-                OpenClaw keeps track of the conversation. With tools off, it
-                streams the reply text over SSE.
+                OpenClaw keeps track of the conversation, searches when needed
+                and streams the reply over SSE.
               </p>
               <span class="pipeline-detail" data-i18n="pipeline_model"
                 >Default model: DeepSeek API</span
@@ -444,8 +444,7 @@ ASSISTANT_ALIASES=Mira</code></pre>
               </p>
               <p data-i18n="setup_voice_mode">
                 Set these values in .env before running setup. This example
-                uses English and keeps the local display on. It turns off
-                search and other tools so replies can stream.
+                uses English and enables web search and the local display.
               </p>
               <div class="code-block light">
                 <button class="copy" data-copy="voice-settings" data-i18n="copy">
@@ -453,7 +452,7 @@ ASSISTANT_ALIASES=Mira</code></pre>
                 </button>
                 <pre><code id="voice-settings" data-i18n="voice_settings">STT_PROVIDER=tinyasr
 STT_LANGUAGE=en
-CLAWSONA_MODULES=display
+CLAWSONA_MODULES=search,display
 OPENCLAW_STREAMING=true</code></pre>
               </div>
             </div>
@@ -523,11 +522,11 @@ uv run clawsona</code></pre>
               Why does ClawSona sometimes wait for the full reply?
             </summary>
             <p data-i18n-html="faq_stream_a">
-              Search is on by default. When search, files, music or Gmail is
-              enabled, ClawSona waits for the full reply. For streaming speech,
-              set <code>CLAWSONA_MODULES=display</code> to keep the screen or
-              <code>CLAWSONA_MODULES=</code> for voice only. Restart ClawSona
-              after changing the setting.
+              OpenClaw may need time to search before it sends the first sentence.
+              Search is on by default. If you turn it off and use files, music
+              or Gmail, ClawSona waits for the full reply. To always wait for
+              the full reply, set <code>OPENCLAW_STREAMING=false</code> and
+              restart ClawSona.
             </p>
           </details>
           <details>

@@ -41,10 +41,20 @@ audio, activation, transcription, playback and the local tool HTTP server.
 5. `openclaw_client.py` sends requests to OpenClaw. It reuses the conversation
    session and sends only the latest user message with system instructions.
    `prompts.py` supplies the configured identity and voice-dialogue instructions.
-6. Voice sessions without ClawSona tool modules receive text over SSE. ClawSona
-   sends each complete sentence to synthesis as the rest of the response arrives.
-   Sessions with tool modules wait for the final reply before speaking.
-   Local bilingual Piper or `elevenlabs_tts.py` synthesizes the speech. ElevenLabs
+   The managed gateway passes the voice instructions to the ClawSona plugin.
+   `deepseek.js` uses them to identify voice requests and sets DeepSeek Flash's
+   `thinking.type` on each chat completion. It checks the current request and
+   recent context for search intent, then enables thinking on tool continuations.
+6. Voice replies use SSE when search is enabled or no tool modules are active.
+   OpenClaw runs the search on the server. ClawSona reads the reply from the
+   same request and sends complete sentences to synthesis as they arrive.
+   When search is off and another tool module is active, ClawSona waits for
+   the full reply. It also waits for the full reply when the user says only
+   the assistant's name or sets `OPENCLAW_STREAMING=false`.
+   Local voices share PCM playback, interruption and echo tracking.
+   `multilingual_tts.py` routes Russian to Piper and English to Piper or
+   `loudkit_tts.py`. The latter streams model chunks through ONNX Runtime or CoreML.
+   ElevenLabs
    can preconnect while the model thinks. An optional Piper fallback handles
    ElevenLabs failures before playback.
 7. `barge_in.py` monitors the microphone only after speech starts. The default

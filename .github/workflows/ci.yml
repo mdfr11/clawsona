@@ -71,6 +71,7 @@ jobs:
       - name: Check plugin syntax
         run: |
           node --check openclaw/clawsona-tools/index.js
+          node --test tests/test_deepseek.mjs
           node --check website/app.js
       - name: Build and inspect archives
         run: |

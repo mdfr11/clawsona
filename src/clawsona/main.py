@@ -317,7 +317,7 @@ async def dispatch(args) -> int:
         )
         if args.output:
             if not hasattr(tts, "save_wav"):
-                raise ValueError("Экспорт WAV поддерживают Piper и ElevenLabs")
+                raise ValueError("Экспорт WAV поддерживают Piper, LoudKit и ElevenLabs")
             path = args.output.expanduser().resolve()
             await tts.save_wav(phrase, path)
             print(f"Озвучка {'piper' if args.voice else config.tts_provider}: {path}")

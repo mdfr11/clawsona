@@ -763,11 +763,14 @@ class Orchestrator:
         name_only = (
             transcript.strip().casefold() == self._config.assistant_name.casefold()
         )
+        tool_modules = self._config.openclaw_tool_modules
+        # OpenClaw runs search on the server and streams the answer on the same
+        # request. Keep the final-only path for other tool setups without search.
         stream_reply = (
             self._config.openclaw_streaming
             and self._audio is not None
             and not name_only
-            and not self._config.openclaw_tool_modules
+            and (not tool_modules or "search" in tool_modules)
         )
         reply_language = None
         if self._audio is not None:
@@ -800,7 +803,7 @@ class Orchestrator:
                     self._config.assistant_name,
                     agent=True,
                     reply_language=reply_language,
-                    tool_modules=self._config.openclaw_tool_modules,
+                    tool_modules=tool_modules,
                 ),
             },
             *history,

@@ -28,11 +28,14 @@ async def download_file(url: str, destination: Path) -> None:
 
 
 async def prepare_models(config, only="all") -> None:
-    needs_piper = config.tts_provider == "piper" or (
+    needs_piper = config.tts_provider in {"piper", "loudkit"} or (
         config.tts_provider == "elevenlabs" and config.elevenlabs_fallback
     )
     if only in {"all", "tts"} and needs_piper:
-        for voice in dict.fromkeys([config.piper_voice, config.piper_english_voice]):
+        voices = [config.piper_voice]
+        if config.tts_provider != "loudkit":
+            voices.append(config.piper_english_voice)
+        for voice in dict.fromkeys(voices):
             locale, speaker, quality = voice.split("-")
             language = locale.split("_")[0]
             base = f"https://huggingface.co/rhasspy/piper-voices/resolve/main/{language}/{locale}/{speaker}/{quality}/{voice}"
@@ -43,6 +46,16 @@ async def prepare_models(config, only="all") -> None:
             card = config.piper_model_path.parent / f"{voice}.MODEL_CARD"
             print(f"Условия голоса: {card.name}", flush=True)
             await download_file(base.rsplit("/", 1)[0] + "/MODEL_CARD", card)
+        if config.tts_provider == "loudkit":
+            from clawsona.loudkit_tts import check_loudkit, prepare_loudkit
+
+            print(f"Подготовка LoudKit ({config.loudkit_backend})", flush=True)
+            await asyncio.to_thread(
+                prepare_loudkit, config.loudkit_model_path, config.loudkit_backend
+            )
+            check_loudkit(
+                config.loudkit_model_path, config.loudkit_voice, config.loudkit_backend
+            )
     if only in {"all", "stt"} and config.stt_provider == "tinyasr":
         from clawsona.tinyasr_stt import load_model
 

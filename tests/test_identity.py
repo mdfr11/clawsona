@@ -13,7 +13,11 @@ from clawsona.openclaw_setup import (
     child_env,
     prepare_openclaw,
 )
-from clawsona.prompts import AGENT_SYSTEM_PROMPT, build_system_prompt
+from clawsona.prompts import (
+    AGENT_SYSTEM_PROMPT,
+    VOICE_INPUT_INSTRUCTIONS,
+    build_system_prompt,
+)
 
 
 @pytest.mark.parametrize("name", ["Мира", "Atlas", "Жан Люк"])
@@ -39,6 +43,16 @@ def test_agent_prompt_mentions_only_selected_tools():
     assert "Текущая дата" not in build_system_prompt(
         "Мира", agent=True, tool_modules=()
     )
+
+
+def test_gateway_can_disable_fast_chat_without_changing_the_prompt(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_FAST_CHAT", "true")
+    config = Settings(_env_file=None)
+    assert (
+        child_env(config)["CLAWSONA_VOICE_PROMPT"] == VOICE_INPUT_INSTRUCTIONS.strip()
+    )
+    monkeypatch.setenv("DEEPSEEK_FAST_CHAT", "false")
+    assert child_env(Settings(_env_file=None))["CLAWSONA_VOICE_PROMPT"] == ""
 
 
 def test_module_sync_keeps_other_tools_and_explicit_denials(tmp_path, monkeypatch):
@@ -68,6 +82,45 @@ def test_module_sync_keeps_other_tools_and_explicit_denials(tmp_path, monkeypatc
     }
     assert updated["agents"] == previous["agents"]
     assert updated["plugins"] == previous["plugins"]
+
+
+def test_module_sync_repairs_only_managed_deepseek_token_field(tmp_path, monkeypatch):
+    monkeypatch.setattr("clawsona.openclaw_setup.profile_dir", lambda config: tmp_path)
+    provider = {
+        "baseUrl": "https://api.deepseek.com",
+        "api": "openai-completions",
+        "models": [
+            {"id": "deepseek-flash", "compat": {"supportsTools": True}},
+            {"id": "deepseek-v4-pro"},
+        ],
+    }
+    target = tmp_path / "openclaw.json"
+    target.write_text(
+        json.dumps(
+            {
+                "agents": {"list": [{"id": "clawsona"}]},
+                "plugins": {"entries": {"clawsona-tools": {"enabled": True}}},
+                "tools": {"allow": ["session_status", "clawsona_search"]},
+                "models": {"providers": {"deepseek": provider}},
+            }
+        )
+    )
+    config = Settings(_env_file=None, clawsona_modules=("search",))
+
+    _sync_tool_modules(config)
+
+    updated = json.loads(target.read_text())
+    models = updated["models"]["providers"]["deepseek"]["models"]
+    assert models[0]["compat"] == {
+        "supportsTools": True,
+        "maxTokensField": "max_tokens",
+    }
+    assert models[1] == provider["models"][1]
+
+    models[0]["compat"]["maxTokensField"] = "max_completion_tokens"
+    target.write_text(json.dumps(updated))
+    _sync_tool_modules(config)
+    assert json.loads(target.read_text()) == updated
 
 
 def test_module_sync_adds_a_separate_agent_without_tools(tmp_path, monkeypatch):
@@ -171,6 +224,8 @@ async def test_openclaw_setup_preserves_configured_name_and_activation(
     prepared = json.loads((root / "openclaw.json").read_text())
     assert prepared["agents"]["list"][0]["skills"] == []
     assert prepared["agents"]["defaults"]["skipBootstrap"] is True
+    model = prepared["models"]["providers"]["deepseek"]["models"][0]
+    assert model["compat"]["maxTokensField"] == "max_tokens"
     assert (
         prepared["agents"]["defaults"]["models"]["deepseek/deepseek-flash"]["params"][
             "maxTokens"

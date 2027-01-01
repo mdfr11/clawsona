@@ -265,27 +265,15 @@ class LocalSTT:
             raise
 
 
-class PiperTTS:
-    def __init__(self, model_path, device=None, *, speed=1.0):
-        from piper import PiperVoice, SynthesisConfig
+class LocalPCMVoice:
+    """Local synthesis with interruptible PCM playback and echo tracking."""
 
-        if (
-            not model_path.is_file()
-            or not model_path.with_suffix(".onnx.json").is_file()
-        ):
-            raise FileNotFoundError(
-                f"Нет голоса Piper {model_path.stem}. "
-                f"Выполните clawsona setup --only tts --voice {model_path.stem}"
-            )
-        self._voice = PiperVoice.load(str(model_path), use_cuda=False)
-        self._voice_name = model_path.stem
+    def __init__(self, provider, voice_name, sample_rate, device=None, *, speed=1.0):
+        self._provider = provider
+        self._voice_name = voice_name
+        self.sample_rate = sample_rate
         self._device = device
         self._speed = speed
-        self._synthesis = (
-            SynthesisConfig(length_scale=self._voice.config.length_scale / speed)
-            if speed != 1.0
-            else None
-        )
         self._cancelled = threading.Event()
         self._output_lock = threading.Lock()
         self._output = None
@@ -299,11 +287,11 @@ class PiperTTS:
         drain_started = None
         completed = False
         with stage_timer(
-            "piper", voice=self._voice_name, chars=len(text), speed=self._speed
+            self._provider, voice=self._voice_name, chars=len(text), speed=self._speed
         ) as metrics:
             try:
                 with sd.OutputStream(
-                    samplerate=self._voice.config.sample_rate,
+                    samplerate=self.sample_rate,
                     channels=1,
                     dtype="int16",
                     device=self._device,
@@ -313,21 +301,20 @@ class PiperTTS:
                     )
                     with self._output_lock:
                         self._output = stream
-                    chunks = iter(
-                        self._voice.synthesize(text, syn_config=self._synthesis)
-                    )
+                    chunks = self._pcm_chunks(text)
                     try:
                         while not self._cancelled.is_set():
                             before = time.perf_counter()
                             try:
-                                chunk = next(chunks)
+                                pcm = next(chunks)
                             except StopIteration:
                                 break
                             finally:
                                 synthesis_s += time.perf_counter() - before
                             if self._cancelled.is_set():
                                 break
-                            pcm = np.frombuffer(chunk.audio_int16_bytes, dtype=np.int16)
+                            if not pcm.size:
+                                continue
                             if first_pcm_s is None:
                                 first_pcm_s = time.perf_counter() - started
                                 log_timing(
@@ -336,12 +323,13 @@ class PiperTTS:
                                 mark_first_audio()
                             before = time.perf_counter()
                             try:
-                                note_playback(pcm, self._voice.config.sample_rate)
+                                note_playback(pcm, self.sample_rate)
                                 stream.write(pcm)
                             finally:
                                 write_s += time.perf_counter() - before
                             samples += pcm.size
                     finally:
+                        chunks.close()
                         # OutputStream.__exit__ drains remaining buffered PCM.
                         drain_started = time.perf_counter()
                 completed = True
@@ -357,16 +345,13 @@ class PiperTTS:
                     )
                     if drain_started is not None
                     else 0.0,
-                    audio_ms=round(samples / self._voice.config.sample_rate * 1000, 3),
+                    audio_ms=round(samples / self.sample_rate * 1000, 3),
                     result="cancelled"
                     if self._cancelled.is_set()
                     else "completed"
                     if completed
                     else "failed",
                 )
-
-    def synthesize_wav(self, text: str, wav: wave.Wave_write) -> None:
-        self._voice.synthesize_wav(text, wav, syn_config=self._synthesis)
 
     async def save_wav(self, text: str, path: Path) -> None:
         """Export a voice sample without opening a speaker or starting an LLM."""
@@ -394,6 +379,40 @@ class PiperTTS:
         with self._output_lock:
             if self._output is not None:
                 self._output.abort()
+
+
+class PiperTTS(LocalPCMVoice):
+    def __init__(self, model_path, device=None, *, speed=1.0):
+        from piper import PiperVoice, SynthesisConfig
+
+        if (
+            not model_path.is_file()
+            or not model_path.with_suffix(".onnx.json").is_file()
+        ):
+            raise FileNotFoundError(
+                f"Нет голоса Piper {model_path.stem}. "
+                f"Выполните clawsona setup --only tts --voice {model_path.stem}"
+            )
+        self._voice = PiperVoice.load(str(model_path), use_cuda=False)
+        super().__init__(
+            "piper",
+            model_path.stem,
+            self._voice.config.sample_rate,
+            device,
+            speed=speed,
+        )
+        self._synthesis = (
+            SynthesisConfig(length_scale=self._voice.config.length_scale / speed)
+            if speed != 1.0
+            else None
+        )
+
+    def _pcm_chunks(self, text):
+        for chunk in self._voice.synthesize(text, syn_config=self._synthesis):
+            yield np.frombuffer(chunk.audio_int16_bytes, dtype=np.int16)
+
+    def synthesize_wav(self, text: str, wav: wave.Wave_write) -> None:
+        self._voice.synthesize_wav(text, wav, syn_config=self._synthesis)
 
 
 @asynccontextmanager
@@ -464,6 +483,21 @@ def create_tts(config):
         )
     if config.tts_provider == "piper":
         return local_piper()
+    if config.tts_provider == "loudkit":
+        from clawsona.loudkit_tts import LoudKitTTS
+        from clawsona.multilingual_tts import MultilingualTTS
+
+        return MultilingualTTS(
+            config.piper_model_path,
+            partial(
+                LoudKitTTS,
+                config.loudkit_model_path,
+                config.loudkit_voice,
+                device=config.output_device,
+                backend=config.loudkit_backend,
+            ),
+            device=config.output_device,
+        )
     from clawsona.tts import TTSClient
 
     return TTSClient(voice=config.tts_voice, device=config.output_device)

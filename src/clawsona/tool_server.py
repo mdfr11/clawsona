@@ -7,7 +7,7 @@ from contextlib import aclosing, asynccontextmanager
 from aiohttp import ClientSession, web
 from pydantic import ValidationError
 
-from clawsona.agent_tools import web_search
+from clawsona.agent_tools import SEARCH_TIMEOUT, web_search
 from clawsona.file_actions import FileActions, FileCommand
 from clawsona.gmail import GMAIL_TIMEOUT, GmailClient, GmailCommand
 from clawsona.gmail_auth import GmailError
@@ -18,7 +18,14 @@ from clawsona.timing import correlation_id, stage_timer, timing_context
 logger = logging.getLogger(__name__)
 # Leave time to return the error before the OpenClaw plugin's 120-second limit.
 FILE_TOOL_TIMEOUT_S = 115
+SEARCH_SESSION = web.AppKey("search_session", ClientSession)
 GMAIL_CLIENT = web.AppKey("gmail_client", GmailClient)
+
+
+async def _search_session(app):
+    async with ClientSession(timeout=SEARCH_TIMEOUT) as session:
+        app[SEARCH_SESSION] = session
+        yield
 
 
 def create_file_actions(config):
@@ -71,6 +78,8 @@ def create_tool_app(config, music=None, *, files=None, show_file=None):
             return web.json_response({"error": message[:300]}, status=400)
 
     app = web.Application(middlewares=[authorize], client_max_size=160 * 1024)
+    if "search" in enabled:
+        app.cleanup_ctx.append(_search_session)
     if "gmail" in enabled:
 
         async def gmail_client(app):
@@ -142,7 +151,10 @@ def create_tool_app(config, music=None, *, files=None, show_file=None):
                 key: data[key] for key in ("day_offset", "time_zone") if key in data
             }
             result = await web_search(
-                data.get("query", ""), config.deepseek_api_key, **options
+                data.get("query", ""),
+                config.deepseek_api_key,
+                session=request.app[SEARCH_SESSION],
+                **options,
             )
         elif operation == "gmail":
             try:

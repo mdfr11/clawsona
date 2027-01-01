@@ -2,6 +2,7 @@ import asyncio
 import io
 import threading
 import wave
+from functools import partial
 from pathlib import Path
 
 from clawsona.audio_io import decode_wav
@@ -10,13 +11,11 @@ from clawsona.local_speech import PiperTTS
 from clawsona.timing import stage_timer
 
 
-class MultilingualPiperTTS:
-    """Route Russian and English spans to their local Piper models."""
+class MultilingualTTS:
+    """Route Russian and English spans to their local voices."""
 
-    def __init__(self, russian_path, english_path, device=None, *, english_speed=1.0):
-        self._paths = {"ru": russian_path, "en": english_path}
-        self._device = device
-        self._english_speed = english_speed
+    def __init__(self, russian_path, english_factory, device=None):
+        self._english_factory = english_factory
         self._voices = {"ru": PiperTTS(russian_path, device=device)}
         self._cancelled = threading.Event()
         self._last_language = "ru"
@@ -24,12 +23,7 @@ class MultilingualPiperTTS:
     async def _voice(self, language):
         if language not in self._voices:
             with stage_timer("startup_tts_language", language=language):
-                self._voices[language] = await asyncio.to_thread(
-                    PiperTTS,
-                    self._paths[language],
-                    device=self._device,
-                    speed=self._english_speed,
-                )
+                self._voices[language] = await asyncio.to_thread(self._english_factory)
         return self._voices[language]
 
     async def speak(self, text: str) -> None:
@@ -58,7 +52,7 @@ class MultilingualPiperTTS:
             await self._voice(language)
 
         def synthesize():
-            sample_rate = self._voices["ru"]._voice.config.sample_rate
+            sample_rate = self._voices["ru"].sample_rate
             with stage_timer(
                 "tts_export", chars=len(text), languages=[p[0] for p in parts]
             ):
@@ -76,3 +70,12 @@ class MultilingualPiperTTS:
                         output.writeframes(pcm.tobytes())
 
         await asyncio.to_thread(synthesize)
+
+
+class MultilingualPiperTTS(MultilingualTTS):
+    def __init__(self, russian_path, english_path, device=None, *, english_speed=1.0):
+        super().__init__(
+            russian_path,
+            partial(PiperTTS, english_path, device=device, speed=english_speed),
+            device=device,
+        )

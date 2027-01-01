@@ -6,12 +6,15 @@ from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 from clawsona.barge_in import addressed_interruption
 from clawsona.config import Settings
 from clawsona.display import DisplayState
 from clawsona.file_actions import FileActions, FileCommand, FileResult
 from clawsona.music_commands import MusicCommand
+from clawsona.openclaw_client import OpenClawClient
 from clawsona.orchestrator import Orchestrator
 from clawsona.prompts import VOICE_INPUT_INSTRUCTIONS
 from clawsona.timing import mark_first_audio
@@ -38,7 +41,7 @@ def make_orchestrator(**overrides):
     stt = MagicMock(transcribe_buffer=AsyncMock(return_value="привет"))
     chat = MagicMock()
 
-    async def stream(messages):
+    async def stream(messages, *, stream=False):
         yield "Привет. "
         yield "Давай поговорим!"
 
@@ -140,7 +143,7 @@ async def test_named_english_question_guides_reply_despite_weak_language_score()
     orch._stt.last_confident_language = None
     requests = []
 
-    async def stream(messages):
+    async def stream(messages, *, stream=False):
         requests.append(messages)
         yield "I'm doing well. How about you?"
 
@@ -151,7 +154,10 @@ async def test_named_english_question_guides_reply_despite_weak_language_score()
     assert requests[0][-1]["content"] == "how are you?"
     system = requests[0][0]["content"]
     assert "Для текущей голосовой реплики дай ответ на английском" in system
-    orch._tts.speak.assert_awaited_once_with("I'm doing well. How about you?")
+    assert [call.args[0] for call in orch._tts.speak.await_args_list] == [
+        "I'm doing well.",
+        "How about you?",
+    ]
 
 
 async def test_display_stays_idle_until_address_and_speaks_on_first_audio():
@@ -267,7 +273,7 @@ async def test_barge_in_cancels_output_and_generation_then_handles_complete_new_
     input_complete = asyncio.Event()
     received = []
 
-    async def stream(messages):
+    async def stream(messages, *, stream=False):
         received.append(messages)
         try:
             yield "Очень длинный старый ответ. "
@@ -306,7 +312,7 @@ async def test_barge_in_cancels_output_and_generation_then_handles_complete_new_
     orch._config.barge_in_enabled = False
     orch._tts.speak.side_effect = None
 
-    async def final_stream(messages):
+    async def final_stream(messages, *, stream=False):
         received.append(messages)
         yield "Объяснение дробей."
 
@@ -359,7 +365,7 @@ async def test_barge_in_does_not_open_microphone_until_speech_starts():
     orch = make_orchestrator(barge_in_enabled=True)
     orch._barge_listener = MagicMock(listen=AsyncMock())
 
-    async def stream(messages):
+    async def stream(messages, *, stream=False):
         orch._barge_listener.listen.assert_not_awaited()
         raise RuntimeError("model unavailable")
         yield
@@ -884,13 +890,19 @@ async def test_continuous_speech_has_bounded_recording():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["piper", "elevenlabs"])
-async def test_tts_begins_before_model_finishes_and_generation_continues(provider):
-    orch = make_orchestrator(clawsona_modules=("display",), tts_provider=provider)
+@pytest.mark.parametrize(
+    "modules", [("display",), ("search",), ("search", "files", "music")]
+)
+async def test_tts_begins_before_model_finishes_and_generation_continues(
+    provider, modules
+):
+    orch = make_orchestrator(clawsona_modules=modules, tts_provider=provider)
     speaking = asyncio.Event()
     generated = asyncio.Event()
 
     async def stream(messages, *, stream):
         assert stream is True
+        assert ("clawsona_search" in messages[0]["content"]) == ("search" in modules)
         yield "Первое предложение."
         yield " "
         await asyncio.wait_for(speaking.wait(), 0.5)
@@ -911,8 +923,59 @@ async def test_tts_begins_before_model_finishes_and_generation_continues(provide
     )
 
 
+async def test_search_in_one_stream_keeps_tool_data_out_of_speech_and_history():
+    orch = make_orchestrator(clawsona_modules=("search",))
+    requests = []
+    search_finished = asyncio.Event()
+    first_sentence = asyncio.Event()
+
+    async def handler(request):
+        requests.append(await request.json())
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        await response.write(
+            b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'
+            b'data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"clawsona_search"}}]}}]}\n\n'
+        )
+        orch._tts.speak.assert_not_awaited()
+        search_finished.set()
+        await response.write(
+            'data: {"choices":[{"delta":{"content":"В Амстердаме. "}}]}\n\n'.encode()
+        )
+        await asyncio.wait_for(first_sentence.wait(), 1)
+        await response.write(
+            'data: {"choices":[{"delta":{"content":"На Музейной площади."}}]}\n\n'.encode()
+            + b"data: [DONE]\n\n"
+        )
+        return response
+
+    async def speak(text):
+        assert search_finished.is_set()
+        if text == "В Амстердаме.":
+            first_sentence.set()
+
+    orch._tts.speak.side_effect = speak
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", handler)
+    async with TestServer(app) as server:
+        orch._chat = OpenClawClient(str(server.make_url("/v1")), "test")
+        await orch._think_and_speak("Найди в интернете музей Ван Гога.")
+
+    assert len(requests) == 1
+    assert requests[0]["stream"] is True
+    assert [call.args[0] for call in orch._tts.speak.await_args_list] == [
+        "В Амстердаме.",
+        "На Музейной площади.",
+    ]
+    assert orch._conversation_history[-1]["content"] == (
+        "В Амстердаме. На Музейной площади."
+    )
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("modules, streaming", [(("files",), True), ((), False)])
+@pytest.mark.parametrize(
+    "modules, streaming", [(("files",), True), (("search",), False)]
+)
 async def test_openclaw_final_reply_uses_one_tts_call_and_prepares_while_model_waits(
     modules, streaming
 ):
@@ -1005,7 +1068,7 @@ async def test_custom_name_and_alias_are_used_throughout_a_conversation():
     )
     received = []
 
-    async def stream(messages):
+    async def stream(messages, *, stream=False):
         received.append(messages)
         yield "Привет!"
 
@@ -1026,7 +1089,8 @@ async def test_model_receives_voice_transcript_context_only_for_microphone(voice
         orch._audio = None
     received = []
 
-    async def stream(messages):
+    async def stream(messages, *, stream=False):
+        assert stream is voice
         received.extend(messages)
         yield "Let's practise English. How was your day?"
 
@@ -1043,7 +1107,7 @@ async def test_system_prompt_history_limit_and_failed_turn_rollback():
     orch = make_orchestrator(max_history_turns=2)
     captured = []
 
-    async def stream(messages):
+    async def stream(messages, *, stream=False):
         captured.append(messages)
         yield "Ответ."
 
@@ -1066,7 +1130,7 @@ async def test_tts_failure_closes_incomplete_llm_stream():
     orch = make_orchestrator()
     closed = asyncio.Event()
 
-    async def stream(messages):
+    async def stream(messages, *, stream=False):
         try:
             for _ in range(20):
                 yield "Предложение. "
@@ -1126,7 +1190,7 @@ async def test_full_conversation_preserves_context_until_explicit_reset():
     )
     received = []
 
-    async def stream(messages):
+    async def stream(messages, *, stream=False):
         received.append(messages)
         yield "Простой ответ."
 
@@ -1147,7 +1211,7 @@ async def test_name_and_question_need_no_acknowledgment_barrier():
     )
     received = []
 
-    async def stream(messages):
+    async def stream(messages, *, stream=False):
         received.append(messages)
         yield "Ответ на вопрос."
 
@@ -1168,7 +1232,7 @@ async def test_name_only_ack_is_generated_by_model_and_background_stays_local():
     )
     received = []
 
-    async def stream(messages):
+    async def stream(messages, *, stream=False):
         received.append(messages)
         yield "Да, я здесь!"
 
@@ -1184,7 +1248,8 @@ async def test_name_only_ack_is_generated_by_model_and_background_stays_local():
 async def test_name_only_acknowledgment_is_one_model_selected_phrase():
     orch = make_orchestrator()
 
-    async def stream(messages):
+    async def stream(messages, *, stream=False):
+        assert not stream
         yield "Да, что хотел?\n\nДа, что хотел?"
 
     orch._chat.chat_stream = stream
@@ -1315,7 +1380,7 @@ async def test_learning_dialogue_needs_name_once_and_goodbye_closes_it():
     )
     received = []
 
-    async def stream(messages):
+    async def stream(messages, *, stream=False):
         received.append(messages)
         yield "Давай разберёмся вместе."
 

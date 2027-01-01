@@ -1,26 +1,36 @@
-# Recording a live ClawSona demo
+# Record a live ClawSona demo
 
-The project page already includes real ElevenLabs voice samples. Its example
-conversations are labeled illustrations. For a live microphone-to-speaker demo,
-record the actual application; do not present scripted screen animations as
-recognition or tool-performance evidence.
+## Set up the screen
 
-## A short recording outline
+Add `search,files,display` to `CLAWSONA_MODULES` in `.env`. Add `music` to the
+list if you have configured Yandex Music. Start ClawSona with the local display.
 
-Aim for 30–45 seconds and use only public, non-personal content:
+```bash
+uv run clawsona --display
+# With Yandex Music:
+uv run --extra music clawsona --display
+```
 
-1. Launch the configured companion. Say its name and a request in one phrase:
-   “Mira, can we practice English?” Let the real reply play.
-2. Ask a short follow-up without repeating the name. Keep the thinking pause
-   inside the sentence to show the endpoint behavior.
-3. Ask for current information, such as a forecast for a specific city. Let
-   OpenClaw search the web and answer from the results.
+Open the address printed at startup and use the fullscreen button. Start a fresh
+conversation with public sample content. Practice the interruption on the same
+microphone and speakers that you will record with.
 
-Capture the speaker and the console timings, with transcript logging enabled
-only for this public conversation. Never show `.env`, tokens, provider dashboards
-or previous sessions. State the CPU, speech models, TTS backend and OpenClaw
-version in the description. Preserve waiting time or label edits explicitly.
+## Record a conversation
 
-Upload the recording to the real public repository once it exists and link it
-from the README. The built-in local voice samples remain useful for visitors
-who want to hear the default voices before installing anything.
+1. If music is enabled, ask “Mira, play some jazz.” Show the track and say
+   “Pause the music.”
+2. Ask “Mira, what's the weather like in Tbilisi today?” Follow up with
+   “What about tomorrow?” so viewers can see OpenClaw use the same city.
+3. Ask “Tell me a little about the history of Tbilisi.” While the reply plays,
+   say “Mira, wait. Give me the short version, please.” The **Interrupt** button
+   on the screen also stops a reply.
+4. Say “Save a short summary of our conversation on my desktop and open it.”
+   End on the document so viewers can see the saved result.
+
+Replace Mira with your configured name. Show the real screen and record the
+speaker audio. Keep the response delays or label the cuts. If you show the
+terminal, keep keys, account details and private transcripts out of the recording.
+
+The project page has example conversations and ElevenLabs voice samples. Its
+display screenshot uses sample data. Link to the live recording from the README
+when it is available.

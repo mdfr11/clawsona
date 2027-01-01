@@ -1,3 +1,5 @@
+import {installDeepSeekVoiceMode} from "./deepseek.js";
+
 export default function register(api) {
   const config = api.pluginConfig;
   const enabled = process.env.CLAWSONA_OPENCLAW_MODULES?.split(",");
@@ -5,6 +7,7 @@ export default function register(api) {
   if (origin.protocol !== "http:" || origin.hostname !== "127.0.0.1") {
     throw new Error("ClawSona tools must use an HTTP loopback address");
   }
+  installDeepSeekVoiceMode(process.env.CLAWSONA_VOICE_PROMPT);
   const toolNames = new Set();
   const gatewayRuns = new Map();
   api.on("before_tool_call", ({toolName, toolCallId, runId}) => {
