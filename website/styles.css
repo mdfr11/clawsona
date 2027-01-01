@@ -628,7 +628,7 @@ h2 {
   display: grid;
   grid-template-columns: 1fr 50px 1fr 50px 1fr;
   gap: 8px;
-  align-items: center;
+  align-items: stretch;
 }
 .pipeline-step {
   border: 1px solid #3a4849;
@@ -672,6 +672,61 @@ h2 {
   color: var(--orange);
   font-size: 1.5rem;
   text-align: center;
+  align-self: center;
+}
+.pause-example {
+  display: grid;
+  grid-template-columns: 1fr 2fr;
+  gap: 20px 48px;
+  border-top: 1px solid #3a4849;
+  margin-top: 35px;
+  padding-top: 34px;
+}
+.pause-example h3 {
+  font-size: 1.4rem;
+  font-weight: 600;
+  letter-spacing: -0.5px;
+  margin: 0 0 12px;
+}
+.pause-example p,
+.pause-example dd {
+  font-size: 1rem;
+  line-height: 1.65;
+  margin: 0;
+  color: #c2cdcf;
+}
+.pause-example dl {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  margin: 0;
+}
+.pause-example dl > div {
+  border-top: 2px solid #5b6869;
+  padding: 18px 24px 0 0;
+  position: relative;
+}
+.pause-example dl > div:first-child {
+  border-color: var(--orange);
+}
+.pause-example dl > div::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--orange);
+  position: absolute;
+  left: 0;
+  top: -6px;
+}
+.pause-example dt {
+  font-size: 1.2rem;
+  font-weight: 600;
+  color: white;
+  margin-bottom: 8px;
+}
+.pause-example > p {
+  grid-column: 2;
+  color: white;
 }
 .data-note {
   border-top: 1px solid #3a4849;
@@ -718,7 +773,9 @@ h2 {
 .repo-link[hidden] {
   display: none;
 }
-.setup-steps {
+.setup-steps,
+.faq-items {
+  min-width: 0;
   border-top: 1px solid var(--line);
 }
 details {
@@ -779,6 +836,10 @@ details[open] > summary:before {
   margin: 0;
   padding-top: 5px;
 }
+.faq .code-block pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .code-block code {
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
   font-size: 0.75rem;
@@ -812,6 +873,14 @@ details[open] > summary:before {
   font-size: 0.8125rem;
   margin-top: 16px;
 }
+.step-content .code-block + p,
+.faq .code-block + p {
+  margin-top: 16px;
+}
+.faq code,
+.step-content p code {
+  overflow-wrap: anywhere;
+}
 .faq {
   display: grid;
   grid-template-columns: 0.9fr 1.1fr;
@@ -822,9 +891,6 @@ details[open] > summary:before {
 .faq h2 {
   font-size: 2.3rem;
   max-width: 300px;
-}
-.faq-items {
-  border-top: 1px solid var(--line);
 }
 .faq summary {
   font-size: 0.875rem;
@@ -1163,6 +1229,25 @@ details[open] > summary:before {
   .pipeline-detail {
     font-size: 0.75rem;
   }
+  .pause-example,
+  .pause-example dl {
+    grid-template-columns: 1fr;
+  }
+  .pause-example dl > div {
+    border-top: 0;
+    border-left: 2px solid #5b6869;
+    padding: 0 0 20px 18px;
+  }
+  .pause-example dl > div::before {
+    top: 8px;
+    left: -6px;
+  }
+  .pause-example dl > div:last-child {
+    padding-bottom: 0;
+  }
+  .pause-example > p {
+    grid-column: 1;
+  }
   .connector {
     transform: rotate(90deg);
     height: 24px;
@@ -1207,6 +1292,7 @@ details[open] > summary:before {
   }
   .faq details p {
     font-size: 0.875rem;
+    padding-right: 0;
   }
   .closing {
     flex-wrap: wrap;

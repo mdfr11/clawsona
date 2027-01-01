@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <meta
       name="description"
-      content="Talk to OpenClaw in English or Russian. ClawSona supports local recognition with TinyASR or Whisper, spoken replies as sentences arrive and voice interruption."
+      content="Talk to OpenClaw in English or Russian. ClawSona can prepare a reply during a short pause, speak while the answer arrives and stop when you say “Stop”."
     />
     <meta name="theme-color" content="#f5f7f8" />
     <meta
@@ -21,8 +21,8 @@
     <meta name="twitter:card" content="summary_large_image" />
     <title>ClawSona — Give your OpenClaw a voice.</title>
     <link rel="icon" type="image/svg+xml" href="assets/mark.svg" />
-    <link rel="stylesheet" href="styles.css?v=voice" />
-    <script defer src="app.js?v=voice"></script>
+    <link rel="stylesheet" href="styles.css?v=early-reply" />
+    <script defer src="app.js?v=early-reply"></script>
   </head>
   <body>
     <a class="skip" href="#main" data-i18n="skip">Skip to content</a>
@@ -251,9 +251,9 @@
             ></audio>
           </div>
           <p class="sample-note" data-i18n="sample_note">
-            Actual ElevenLabs samples, synthesized from public demo text. Local
-            Piper is also available. This page does not request microphone
-            access.
+            These samples use ElevenLabs. For local speech, ClawSona uses Piper
+            by default. You can also try LoudKit for English. This page does
+            not request microphone access.
           </p>
         </div>
       </section>
@@ -301,9 +301,8 @@
               </h2>
             </div>
             <p data-i18n="how_description">
-              ClawSona handles the microphone, speech and playback. OpenClaw
-              manages the conversation and chooses when a tool is needed. Each
-              part has a job.
+              ClawSona listens and speaks. OpenClaw manages the conversation,
+              searches the web and uses the tools you enable.
             </p>
           </div>
           <div class="pipeline">
@@ -323,11 +322,12 @@
                 >THE AGENT</span
               ><strong>OpenClaw</strong>
               <p data-i18n="pipeline_2_text">
-                OpenClaw keeps track of the conversation, searches when needed
-                and streams the reply over SSE.
+                DeepSeek Flash skips reasoning for ordinary conversation.
+                For web searches, it uses reasoning. OpenClaw can stream the
+                reply over SSE in both cases.
               </p>
               <span class="pipeline-detail" data-i18n="pipeline_model"
-                >Default model: DeepSeek API</span
+                >DeepSeek Flash · SSE</span
               >
             </div>
             <span class="connector" aria-hidden="true">→</span>
@@ -336,18 +336,50 @@
                 >BACK TO YOUR SPEAKER</span
               ><strong data-i18n="pipeline_3">A spoken reply</strong>
               <p data-i18n="pipeline_3_text">
-                ClawSona sends each complete sentence to Piper or ElevenLabs
-                for speech synthesis.
+                ClawSona sends each complete sentence to your chosen voice.
+                Piper speaks English and Russian. LoudKit can speak the
+                English parts locally.
               </p>
-              <span class="pipeline-detail">Piper · ElevenLabs</span>
+              <span class="pipeline-detail">Piper · LoudKit · ElevenLabs</span>
             </div>
           </div>
+          <section class="pause-example" aria-labelledby="pause-title">
+            <div>
+              <h3 id="pause-title" data-i18n="pause_title">
+                A pause after a short phrase
+              </h3>
+              <p data-i18n="pause_intro">
+                With TinyASR, you can enable early replies during a conversation.
+                This example uses a phrase shorter than two seconds and the
+                default silence interval.
+              </p>
+            </div>
+            <dl>
+              <div>
+                <dt data-i18n="pause_prepare">1.2 s of silence</dt>
+                <dd data-i18n="pause_prepare_text">
+                  ClawSona starts preparing a reply. The microphone stays on.
+                </dd>
+              </div>
+              <div>
+                <dt data-i18n="pause_confirm">1.8 s of silence</dt>
+                <dd data-i18n="pause_confirm_text">
+                  ClawSona confirms the end of your turn. It can now speak
+                  and use tools.
+                </dd>
+              </div>
+            </dl>
+            <p data-i18n="pause_resume">
+              If you continue speaking, ClawSona cancels the draft and
+              transcribes the full phrase.
+            </p>
+          </section>
           <div class="data-note">
             <span aria-hidden="true">⌁</span>
             <p data-i18n="data_note">
-              Speech recognition is local. Recognized requests go to your
-              configured model. OpenClaw keeps session history. Cloud voices
-              send reply text to their provider.
+              Speech recognition runs on your device. ClawSona sends the text
+              to the configured model. OpenClaw stores its session history.
+              With ElevenLabs, the provider also receives the reply text.
             </p>
           </div>
         </div>
@@ -421,7 +453,7 @@ cp -n .env.example .env</code></pre>
             <div class="step-content">
               <p data-i18n="setup_2_note">
                 Add your own DeepSeek API key to .env. Then choose a name and
-                optional spellings:
+                optional spellings.
               </p>
               <div class="code-block light">
                 <button class="copy" data-copy="identity" data-i18n="copy">
@@ -486,6 +518,34 @@ uv run clawsona</code></pre>
               >
             </div>
           </details>
+          <details>
+            <summary>
+              <span data-i18n="setup_pause">Try early replies with TinyASR</span
+              ><span class="step-state">.ENV</span>
+            </summary>
+            <div class="step-content">
+              <p data-i18n="setup_pause_note">
+                Enable TinyASR and streaming as shown above. Add these settings
+                to .env. Restart ClawSona and its OpenClaw gateway.
+              </p>
+              <div class="code-block light">
+                <button class="copy" data-copy="pause-settings" data-i18n="copy">
+                  Copy
+                </button>
+                <pre><code id="pause-settings">VAD_ADAPTIVE_PAUSE=true
+VAD_EARLY_REPLY=true</code></pre>
+              </div>
+              <p data-i18n="setup_pause_cost">
+                A cancelled reply can still use model tokens.
+              </p>
+              <p data-i18n-html="setup_pause_cutoff">
+                With adaptive pauses on and early replies off,
+                <code>VAD_SHORT_SILENCE_MS=1200</code> ends a short turn
+                after 1.2 seconds of silence. This setting can split a longer
+                phrase if you pause after the first words.
+              </p>
+            </div>
+          </details>
         </div>
       </section>
 
@@ -498,8 +558,8 @@ uv run clawsona</code></pre>
           <details>
             <summary data-i18n="faq_1_q">Does everything run offline?</summary>
             <p data-i18n="faq_1_a">
-              Whisper, TinyASR and Piper run locally after you download the
-              models. The default DeepSeek model and web search require internet.
+              Whisper, TinyASR, Piper and LoudKit run locally after you download
+              the models. DeepSeek and web search require an internet connection.
             </p>
           </details>
           <details>
@@ -522,11 +582,54 @@ uv run clawsona</code></pre>
               Why does ClawSona sometimes wait for the full reply?
             </summary>
             <p data-i18n-html="faq_stream_a">
-              OpenClaw may need time to search before it sends the first sentence.
-              Search is on by default. If you turn it off and use files, music
-              or Gmail, ClawSona waits for the full reply. To always wait for
-              the full reply, set <code>OPENCLAW_STREAMING=false</code> and
-              restart ClawSona.
+              OpenClaw can search before it sends the first sentence. Search is
+              on by default. If you disable search and use files, music or Gmail,
+              ClawSona waits for the full OpenClaw reply. To always wait for the
+              full reply, set <code>OPENCLAW_STREAMING=false</code> and restart
+              ClawSona.
+            </p>
+          </details>
+          <details>
+            <summary data-i18n="faq_direct_q">
+              Can I talk to DeepSeek directly?
+            </summary>
+            <p data-i18n-html="faq_direct_a">
+              Set <code>DEEPSEEK_DIRECT_CHAT=true</code> and
+              <code>OPENCLAW_STREAMING=true</code> in .env. Restart ClawSona.
+              For ordinary voice turns, ClawSona receives the reply directly
+              from DeepSeek over SSE. Search and tool requests go to OpenClaw.
+              ClawSona uses your words and the previous exchange to choose
+              the route.
+            </p>
+            <p data-i18n-html="faq_status_a">
+              If you use OpenClaw for ordinary dialogue, you can hide
+              <code>session_status</code> for those requests. With
+              <code>DEEPSEEK_FAST_CHAT=true</code>, set
+              <code>DEEPSEEK_CHAT_SESSION_STATUS=false</code> and restart
+              the gateway.
+            </p>
+          </details>
+          <details>
+            <summary data-i18n="faq_loudkit_q">
+              How do I try LoudKit for English?
+            </summary>
+            <p data-i18n-html="faq_loudkit_a">
+              Set <code>TTS_PROVIDER=loudkit</code> in .env. LoudKit speaks
+              English. Piper speaks Russian. The ONNX models need about
+              2.5 GB of disk space. Run these commands in the project folder.
+            </p>
+            <div class="code-block">
+              <button class="copy" data-copy="loudkit-setup" data-i18n="copy">
+                Copy
+              </button>
+              <pre><code id="loudkit-setup">uv sync --extra loudkit
+uv run --extra loudkit clawsona setup --only tts
+uv run --extra loudkit clawsona</code></pre>
+            </div>
+            <p data-i18n-html="faq_coreml_a">
+              On Apple silicon, you can set <code>LOUDKIT_BACKEND=coreml</code>.
+              Use <code>--extra loudkit-coreml</code> to prepare the models
+              and run ClawSona.
             </p>
           </details>
           <details>
