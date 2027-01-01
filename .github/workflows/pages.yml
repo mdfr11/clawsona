@@ -1,6 +1,8 @@
 name: Project page
 
 on:
+  push:
+    branches: [master]
   workflow_dispatch:
 
 permissions:

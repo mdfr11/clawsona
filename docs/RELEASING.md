@@ -21,8 +21,8 @@ publish files from previous builds by accident.
 
 Physical audio, recognition quality and live provider compatibility need separate
 integration checks. State the tested OpenClaw version and outstanding limitations
-in release notes. GitHub Actions is configured for tests and artifact building;
-it does not publish packages or deploy anything automatically.
+in release notes. The **CI** workflow runs tests and checks the build.
+Package publication requires a separate release step.
 
 ## Repository and project page
 
@@ -31,11 +31,12 @@ Publish only reviewed source commits. API keys, generated OpenClaw profiles,
 accounts, logs and model weights are private runtime state; the intentional
 public voice samples are documented in `website/media/README.md`.
 
-GitHub Pages uses the manually triggered **Project page** workflow. Select
-**Settings → Pages → Source: GitHub Actions** before its first run. The workflow
-builds and validates the source archive, renders the static page, and publishes
-it with the repository URL populated automatically. The site does not need
-API keys, analytics, external fonts or a model connection.
+Select **Settings → Pages → Source: GitHub Actions** before the first deployment.
+Each push to `master` starts the **Project page** workflow. It builds and
+verifies the source archive, then publishes the archive and site together.
+You can also run **Project page** manually from the **Actions** tab.
+The workflow adds the repository URL to the site. The site needs no API keys,
+analytics, external fonts or model connection.
 
 For local preview, see [website/README.md](../website/README.md). The source
 archive can also be unpacked independently of Git history. Check dependencies,

@@ -26,11 +26,12 @@ is shown only when that value is valid; source download works independently.
 
 ## GitHub Pages
 
-The repository includes a manually triggered `pages.yml` workflow. In the public
-repository, select **Settings → Pages → Source: GitHub Actions**, then run the
-**Project page** workflow. It builds the source archive and the static page,
-and publishes the `website/dist` artifact. Relative URLs support project subpaths.
-No API keys or account tokens belong in the website.
+In the public repository, select **Settings → Pages → Source: GitHub Actions**.
+Each push to `master` starts the **Project page** workflow (`pages.yml`).
+It builds and verifies the source archive, then publishes it with the site
+in `website/dist`. You can also run **Project page** manually from the
+**Actions** tab. Relative URLs support project subpaths.
+Keep API keys and account tokens out of the website.
 
 ## Media
 
